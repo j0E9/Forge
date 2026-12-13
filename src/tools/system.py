@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import platform
+from pathlib import Path
 import re
 import shutil
 import socket
@@ -23,6 +24,13 @@ def _run(cmd: list[str], timeout: int = 20) -> str:
         return ((p.stdout or "") + (p.stderr or "")).strip()
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
         return f"(command failed: {exc})"
+
+
+def _os_label(uname) -> str:
+    if uname.system == "Darwin":
+        ver = platform.mac_ver()[0]
+        return f"macOS {ver} (Darwin {uname.release})" if ver else f"macOS (Darwin {uname.release})"
+    return f"{uname.system} {uname.release} ({uname.version})"
 
 
 class SystemTools:
@@ -46,7 +54,7 @@ class SystemTools:
         lines = [
             "System information:",
             f"  Hostname: {socket.gethostname()}",
-            f"  OS: {uname.system} {uname.release} ({uname.version})",
+            f"  OS: {_os_label(uname)}",
             f"  Machine: {uname.machine}   Processor: {uname.processor}",
             f"  CPU cores (logical): {os.cpu_count()}",
             f"  Python: {sys.version.split()[0]} ({sys.executable})",
@@ -75,6 +83,23 @@ class SystemTools:
                 lines.append(f"  RAM: {m.ullTotalPhys/1024**3:.1f} GB total, "
                              f"{m.ullAvailPhys/1024**3:.1f} GB available ({m.dwMemoryLoad}% used)")
             except Exception:  # noqa: BLE001
+                pass
+        elif platform.system() == "Darwin":
+            # RAM and CPU name used to be reported on Windows only ("Total RAM: Not reported").
+            cpu = _run(["sysctl", "-n", "machdep.cpu.brand_string"]).strip()
+            if cpu:
+                lines.insert(4, f"  CPU: {cpu}")
+            try:
+                total = int(_run(["sysctl", "-n", "hw.memsize"]).strip())
+                lines.append(f"  RAM: {total/1024**3:.1f} GB total")
+            except ValueError:
+                pass
+        elif platform.system() == "Linux":
+            try:
+                info = dict(l.split(":", 1) for l in Path("/proc/meminfo").read_text().splitlines() if ":" in l)
+                tot, avail = (int(info[k].split()[0]) / 1024**2 for k in ("MemTotal", "MemAvailable"))
+                lines.append(f"  RAM: {tot:.1f} GB total, {avail:.1f} GB available")
+            except (OSError, KeyError, ValueError):
                 pass
         try:
             u = shutil.disk_usage(os.environ.get("SystemDrive", "C:") + "\\" if platform.system() == "Windows" else "/")
@@ -156,6 +181,10 @@ class SystemTools:
             # BSD/macOS netstat does not support Linux's -p/-u/-t combination.
             return "Active connections (netstat -an):\n" + _run(["netstat", "-an"])[:MAX_OUT]
 
+        # Many current distros ship iproute2's `ss` but not net-tools' `netstat`.
+        out = _run(["ss", "-tunap"])
+        if not out.startswith("(command failed"):
+            return "Active connections (ss -tunap):\n" + out[:MAX_OUT]
         return "Active connections (netstat):\n" + _run(["netstat", "-tunap"])[:MAX_OUT]
 
     def get_env(self, name: str) -> str:

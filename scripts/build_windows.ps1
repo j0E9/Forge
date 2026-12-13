@@ -32,8 +32,11 @@ if ($LASTEXITCODE -ne 0) { throw 'Failed to install build dependencies.' }
 if ($LASTEXITCODE -ne 0) { throw 'Unit tests failed; refusing to package.' }
 
 # --- Build the executable --------------------------------------------------
-if (Test-Path 'build') { Remove-Item 'build' -Recurse -Force }
-if (Test-Path 'dist') { Remove-Item 'dist' -Recurse -Force }
+# Only clear this build's own outputs: dist\ and build\ also hold the macOS
+# spec/icon and .dmg files, which must survive a Windows build.
+foreach ($p in @("build\$AppName", "dist\$AppName")) {
+    if (Test-Path $p) { Remove-Item $p -Recurse -Force }
+}
 
 & $Py -m PyInstaller --noconfirm --clean --windowed --name $AppName `
     --icon src\assets\forge.ico `
@@ -41,6 +44,7 @@ if (Test-Path 'dist') { Remove-Item 'dist' -Recurse -Force }
     --paths src `
     --collect-submodules tools `
     --hidden-import config --hidden-import providers --hidden-import agent_support `
+    --hidden-import task_manager --hidden-import task_planner `
     src\app.py
 if ($LASTEXITCODE -ne 0) { throw 'PyInstaller build failed.' }
 Write-Host "App EXE built at dist\$AppName\$AppName.exe" -ForegroundColor Green

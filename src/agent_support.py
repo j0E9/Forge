@@ -328,6 +328,52 @@ _ALIASES = {
 }
 
 
+# Tools that only look at the workspace. Repeating one without a change in between gives the same answer.
+READ_ONLY_TOOLS = frozenset({"read_file", "read_lines", "search_files", "list_files", "tree", "locate",
+                             "grep_regex", "find_in_file", "find_folder"})
+_FOLDER_LISTING_TOOLS = frozenset({"tree", "list_files", "search_files", "grep_regex", "locate", "find_in_file"})
+
+# Names a model reaches for that Forge spells differently.
+TOOL_NAME_ALIASES = {
+    "print_tree": "tree", "show_tree": "tree", "directory_tree": "tree", "list_tree": "tree", "dir_tree": "tree",
+    "open_file": "read_file", "view_file": "read_file", "cat": "read_file", "cat_file": "read_file",
+    "get_file": "read_file", "read": "read_file", "file_read": "read_file", "view": "read_file",
+    "ls": "list_files", "list_dir": "list_files", "list_directory": "list_files", "listdir": "list_files",
+    "dir": "list_files", "list_folder": "list_files",
+    "grep": "search_files", "search": "search_files", "find_files": "search_files", "search_code": "search_files",
+    "ripgrep": "search_files", "rg": "search_files", "search_in_files": "search_files",
+    "create_file": "write_file", "save_file": "write_file", "write": "write_file", "file_write": "write_file",
+    "shell": "run_command", "bash": "run_command", "exec": "run_command", "execute": "run_command",
+    "run_shell": "run_command", "terminal": "run_command", "sh": "run_command", "run": "run_command",
+    "replace_in_file": "edit_file", "str_replace": "edit_file", "update_file": "edit_file", "patch_file": "edit_file",
+    "mkdir": "make_dir", "create_directory": "make_dir", "create_dir": "make_dir",
+}
+
+
+def resolve_tool_name(name: str, known) -> str | None:
+    """Map a misspelled or invented tool name to a real one, or None when it is not clear."""
+    import difflib
+    if name in known:
+        return name
+    key = re.sub(r"[^a-z0-9_]", "", (name or "").lower().replace("-", "_"))
+    if key in known:
+        return key
+    target = TOOL_NAME_ALIASES.get(key)
+    if target in known:
+        return target
+    close = difflib.get_close_matches(key, sorted(known), n=1, cutoff=0.88)
+    return close[0] if close else None
+
+
+def unknown_tool_message(name: str, known) -> str:
+    import difflib
+    close = difflib.get_close_matches((name or "").lower(), sorted(known), n=4, cutoff=0.5)
+    core = [n for n in ("read_file", "write_file", "edit_file", "list_files", "search_files", "run_command") if n in known]
+    return (f"ERROR: unknown tool '{name}'. "
+            + (f"Closest: {', '.join(close)}. " if close else "")
+            + f"Core tools: {', '.join(core)}. Call one of the real tool names exactly.")
+
+
 def normalize_args(name: str, args, schema: dict | None):
     """Return (args, error). Maps common wrong names to the real ones."""
     args = dict(args) if isinstance(args, dict) else {}
@@ -335,6 +381,8 @@ def normalize_args(name: str, args, schema: dict | None):
         return args, None
     params = schema.get("parameters", {}) or {}
     props = params.get("properties", {}) or {}
+    if name in _FOLDER_LISTING_TOOLS and "path" in props and str(args.get("path", ".")).strip() == "":
+        args["path"] = "."  # an empty folder means the workspace root
     for canon, aliases in _ALIASES.items():
         if canon in props and canon not in args:
             for a in aliases:
@@ -461,29 +509,42 @@ def estimate_tokens(messages: list[dict], tools: list[dict] | None = None) -> in
     return n // 4 + 1
 
 
-def compact_messages(messages: list[dict], keep_recent: int = 4, budget_tokens: int | None = None,
-                     tools: list[dict] | None = None) -> None:
-    """In place: shorten old tool results and the file bodies the model already wrote."""
+DEFAULT_CONTEXT_BUDGET = 48000  # tokens, for providers that do not report a context window
+
+
+def compact_messages(messages: list[dict], keep_recent: int = 6, budget_tokens: int | None = None,
+                     tools: list[dict] | None = None, scale: float = 1.0) -> None:
+    """In place: shrink the context only as far as the budget requires, oldest results first.
+
+    File reads and search results are what the model works from, so they stay whole until the
+    context is actually full. Clipping them early made the model forget what it had read and
+    read the same file again and again.
+    """
+    budget_tokens = budget_tokens or DEFAULT_CONTEXT_BUDGET
     tool_idx = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
-    old = set(tool_idx[:-keep_recent]) if len(tool_idx) > keep_recent else set()
+    protected_tools = set(tool_idx[-keep_recent:]) if keep_recent else set()
     last_assistant = max((i for i, m in enumerate(messages) if m.get("role") == "assistant"), default=-1)
+    for i in tool_idx:  # oldest first
+        if estimate_tokens(messages, tools) * scale <= budget_tokens:
+            break
+        content = messages[i].get("content") or ""
+        if i not in protected_tools and len(content) > 300:
+            messages[i]["content"] = clip(content, 300) + "\n[older result clipped to save space; call the tool again if you need it]"
     for i, m in enumerate(messages):
-        if i in old:
-            m["content"] = clip(m.get("content") or "", 300)
         if m.get("role") == "assistant" and i != last_assistant:
             for c in m.get("tool_calls") or []:
                 a = c.get("function", {}).get("arguments")
                 if isinstance(a, dict) and isinstance(a.get("content"), str) and len(a["content"]) > 200:
                     a["content"] = a["content"][:120] + f"...[{len(a['content'])} chars, already written]"
-    if budget_tokens:
-        # Still too big: clip everything except system + last user + last 2 messages harder.
-        protected = {0, len(messages) - 1, len(messages) - 2}
-        for limit in (1500, 600, 250):
-            if estimate_tokens(messages, tools) <= budget_tokens:
-                break
-            for i, m in enumerate(messages):
-                if i not in protected and m.get("role") in ("tool", "assistant", "user") and len(m.get("content") or "") > limit:
-                    m["content"] = clip(m["content"], limit)
+    # Still too big: clip everything except system + last user + last 2 messages harder.
+    protected = {0, len(messages) - 1, len(messages) - 2}
+    for limit in (1500, 600, 250):
+        if estimate_tokens(messages, tools) * scale <= budget_tokens:
+            break
+        for i, m in enumerate(messages):
+            if (i not in protected and not m.get("_pin") and m.get("role") in ("tool", "assistant", "user")
+                    and len(m.get("content") or "") > limit):
+                m["content"] = clip(m["content"], limit)
 
 
 # --------------------------------------------------------------------------- #
@@ -705,3 +766,77 @@ class Supervisor:
         if passed:
             return f"✓ checks passed — {len(passed)} independent check(s), no issues found"
         return "✓ done — no build artifacts to verify"
+
+
+# --------------------------------------------------------------------------- #
+# Grounding: an answer about the project must come from the project
+# --------------------------------------------------------------------------- #
+_INVESTIGATE = re.compile(r"(?i)\b(explain|find|where|which|how (?:does|do|is)|list|show|what (?:does|is|are)|look|"
+                          r"analy[sz]e|review|check|inspect|summari[sz]e|describe|trace|locate|search|audit|read)\b")
+_WORKSPACE_CUES = re.compile(r"(?i)\b(files?|functions?|code(?:base)?|project|repo(?:sitory)?|folder|director(?:y|ies)|"
+                             r"workspace|modules?|class(?:es)?|scripts?|source|implementation)\b")
+_FILE_TOKEN = re.compile(r"`([\w./-]+\.(?:py|js|jsx|ts|tsx|json|md|html|css|go|rs|java|kt|c|cc|cpp|h|hpp|sh|yml|yaml|"
+                         r"toml|txt|sql|rb|php|swift))`")
+_SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".next", "target"}
+
+
+def _workspace_files(workspace, limit: int = 20000) -> list[str]:
+    import os
+    out = []
+    root = str(workspace)
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS and not d.startswith(".")]
+        for f in filenames:
+            out.append(os.path.relpath(os.path.join(dirpath, f), root).replace("\\", "/"))
+            if len(out) >= limit:
+                return out
+    return out
+
+
+def grounding_problem(task: str, answer: str, workspace, executed_tools, seen_text) -> str:
+    """Return a correction when an answer about the project was not read from the project, else ''."""
+    task, answer = task or "", answer or ""
+    if workspace is None or not (_INVESTIGATE.search(task) and _WORKSPACE_CUES.search(task)):
+        return ""
+    try:
+        files = _workspace_files(workspace)
+    except OSError:
+        return ""
+    if not files:
+        return ""
+    if not (set(executed_tools) & READ_ONLY_TOOLS or "run_command" in executed_tools):
+        return ("You answered without looking at the workspace. Do not answer from memory. Call list_files or "
+                "search_files to find the relevant files, read them with read_file, then answer using only what "
+                "you read. Name only files and functions that appeared in tool results.")
+    rels = {f.lower() for f in files}
+    names = {f.rsplit("/", 1)[-1] for f in rels}
+    blob = (" ".join(seen_text) + " " + task).lower()
+    invented = []
+    for m in _FILE_TOKEN.finditer(answer):
+        tok = m.group(1).lower().replace("\\", "/").lstrip("./")
+        if tok in rels or tok.rsplit("/", 1)[-1] in names or tok in blob:
+            continue
+        invented.append(m.group(1))
+    invented = list(dict.fromkeys(invented))[:6]
+    if invented:
+        return ("Your answer names files that do not exist in the workspace and never appeared in any tool "
+                "result: " + ", ".join(invented) + ". Look at the real files (list_files / search_files / "
+                "read_file), correct the answer, and name only what you saw.")
+    return ""
+
+
+_GENERIC_REPLY = re.compile(r"(?i)(what would you like|what can i (?:help|do)|how can i (?:help|assist)|"
+                            r"let me know (?:what|how|which)|i['\u2019]?m ready|i am ready|ready to help|ready for your|"
+                            r"waiting for (?:your|further)|please (?:tell|let) me)")
+
+
+def off_task_problem(task: str, answer: str, executed_tools) -> str:
+    """After real work, a 'what would you like to do?' reply means the model lost the task."""
+    if not executed_tools or len((task or "").split()) <= 4:
+        return ""
+    answer = answer or ""
+    message = ("That reply does not answer the task; it reads as if the task was forgotten. The task is: "
+               f"{task[:300]} Continue with tools, or answer it now from what you read above.")
+    if len(answer) < 400 and _GENERIC_REPLY.search(answer):
+        return message
+    return ""

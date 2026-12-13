@@ -111,6 +111,14 @@ class WorkspaceTools:
     # ----- read tools ------------------------------------------------------
     IGNORED = {".git", ".venv", ".build-venv", "venv", "env", "node_modules",
                "__pycache__", "dist", "build", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
+    _JUNK_SUFFIXES = (".bak", ".orig", ".rej", ".swp", ".tmp", "~", ".pyc", ".min.js", ".min.css")
+    _JUNK_NAMES = {"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock"}
+
+    @classmethod
+    def _is_junk(cls, name: str) -> bool:
+        low = name.casefold()
+        return low.endswith(cls._JUNK_SUFFIXES) or low in cls._JUNK_NAMES or ".before_" in low or ".localqwen" in low
+
     _STOPWORDS = {"the", "a", "an", "my", "file", "folder", "project", "that", "this", "for", "to", "in",
                   "of", "and", "with", "please", "find", "where", "is", "it", "on", "about",
                   "locate", "open", "named", "called", "search", "look", "me", "some"}
@@ -150,7 +158,7 @@ class WorkspaceTools:
         if not base.exists(): return f"Not found: {relative}"
         hits, count = [], 0
         for p in base.rglob("*"):
-            if not p.is_file() or any(part in self.IGNORED for part in p.parts): continue
+            if not p.is_file() or any(part in self.IGNORED for part in p.parts) or self._is_junk(p.name): continue
             try:
                 if p.stat().st_size > MAX_FILE_BYTES: continue
                 text = p.read_text(encoding="utf-8")
@@ -384,7 +392,7 @@ class WorkspaceTools:
             except OSError:
                 return
             entries = [e for e in entries if e.name.casefold() not in self.IGNORED
-                       and not e.name.startswith(".")][:200]
+                       and not e.name.startswith(".") and not self._is_junk(e.name)][:200]
             for i, e in enumerate(entries):
                 last = i == len(entries) - 1
                 lines.append(f"{prefix}{'└─ ' if last else '├─ '}{e.name}{'/' if e.is_dir() else ''}")

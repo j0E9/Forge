@@ -27,7 +27,88 @@ Rules:
 - Do not add dependencies merely because one task appears earlier.
 - Include enough detail that an executor can perform each task without guessing.
 - Do not claim that any task has already been completed.
+- Plan ONLY what the latest request asks for. The earlier conversation is background: never plan
+  work from earlier requests again.
+- If the request is a question, a status check or a short follow-up (for example "did you build
+  it?"), return ONE task that answers it by inspecting the workspace. Do not plan new work.
+- Never add tasks the user did not ask for: no creating Git repositories, branch protection,
+  CI/CD pipelines, deployments, publishing, or pushing to GitHub or any other service, unless the
+  user explicitly asked for that. "Host it" means run it locally.
 """
+
+
+_INFRA_TASK = re.compile(
+    r"(?i)branch protection|ci\s*/\s*cd|github actions|"
+    r"\b(?:create|initiali[sz]e|set\s*up)\b[^.]{0,30}\brepo(?:sitory)?\b|"
+    r"\bpush(?:ing)?\b[^.]{0,30}\b(?:github|remote|origin)\b|"
+    r"\bdeploy\w*|\bcdn\b|\bpublish\w*|\bdocker (?:hub|registry)\b|\bkubernetes\b|\bterraform\b")
+_INFRA_ASKED = re.compile(
+    r"(?i)\b(?:repo|repository|git|github|gitlab|ci|cd|pipeline|deploy\w*|cdn|publish\w*|push|docker|"
+    r"kubernetes|terraform|cloud|vercel|netlify|aws|azure|heroku|production|release)\b")
+
+
+def single_task(request: str) -> list[dict]:
+    return [{
+        "id": "task_1",
+        "title": "Handle the request",
+        "description": (request or "").strip() + "\n\nDo only what this message asks. Do not redo or "
+                       "extend earlier work, and do not create repositories, pipelines or deployments.",
+        "depends_on": [],
+        "status": "pending",
+        "attempts": 0,
+        "result": "",
+    }]
+
+
+def restrict_to_request(plan: list[dict], request: str, history=None) -> list[dict]:
+    """Drop what the planner invented: re-planned earlier work and infrastructure nobody asked for."""
+    request = (request or "").strip()
+    # A short follow-up ("did you build it") must not re-plan the whole earlier project.
+    if history and len(request.split()) <= 8 and len(plan) > 3:
+        return single_task(request)
+    recent_user = " ".join(
+        str(h.get("content") or "")[:2000] for h in (history or [])[-4:] if h.get("role") == "user")
+    if _INFRA_ASKED.search(request + " " + recent_user):
+        return plan
+    drop = {t["id"] for t in plan if _INFRA_TASK.search(f"{t['title']} {t['description']}")}
+    if not drop:
+        return plan
+    if len(drop) == len(plan):
+        return single_task(request)
+    by_id = {t["id"]: t for t in plan}
+
+    def live_deps(deps, seen=()):
+        out = []
+        for dep in deps:
+            if dep in drop and dep not in seen:
+                out.extend(live_deps(by_id[dep]["depends_on"], seen + (dep,)))
+            elif dep not in drop:
+                out.append(dep)
+        return out
+
+    kept = [dict(t, depends_on=list(dict.fromkeys(live_deps(t["depends_on"])))) for t in plan if t["id"] not in drop]
+    renumber = {t["id"]: f"task_{i}" for i, t in enumerate(kept, 1)}
+    for t in kept:
+        t["depends_on"] = [renumber[d] for d in t["depends_on"]]
+        t["id"] = renumber[t["id"]]
+    return kept
+
+
+_BUILD_CUE = re.compile(r"(?i)\b(build|create|make|implement|develop|set\s*up|generate|design|clone|migrate|"
+                        r"refactor|rewrite|integrate|add|fix|write)\b")
+
+
+def should_plan(request: str) -> bool:
+    """Questions and small asks run directly; a planning round trip costs a model call for nothing."""
+    text = (request or "").strip()
+    words = len(text.split())
+    if words <= 4:
+        return False
+    if words <= 12 and not _BUILD_CUE.search(text):
+        return False
+    if text.endswith("?") and words <= 25 and not _BUILD_CUE.search(text):
+        return False
+    return True
 
 
 class TaskPlanError(ValueError):
@@ -47,16 +128,20 @@ def _extract_json(content: str) -> dict:
     try:
         value = json.loads(text)
     except json.JSONDecodeError:
-        # Some models prepend a short sentence. Only accept a complete JSON
-        # object that can be isolated unambiguously.
-        start = text.find("{")
-        end = text.rfind("}")
-        if start < 0 or end <= start:
-            raise TaskPlanError("The model did not return a JSON task plan.")
-        try:
-            value = json.loads(text[start:end + 1])
-        except json.JSONDecodeError as exc:
-            raise TaskPlanError(f"The task plan contains invalid JSON: {exc}") from exc
+        # Models sometimes add a sentence or a second object around the plan. Take the first
+        # complete JSON object that has a "tasks" list and ignore whatever follows it.
+        decoder = json.JSONDecoder()
+        value = None
+        for match in re.finditer(r"\{", text):
+            try:
+                candidate, _ = decoder.raw_decode(text[match.start():])
+            except json.JSONDecodeError:
+                continue
+            if isinstance(candidate, dict) and "tasks" in candidate:
+                value = candidate
+                break
+        if value is None:
+            raise TaskPlanError("The model did not return a valid JSON task plan.")
 
     if not isinstance(value, dict):
         raise TaskPlanError("The task plan must be a JSON object.")
@@ -161,8 +246,8 @@ def create_plan(provider, model: str, request: str, history=None,
     messages.append({
         "role": "user",
         "content": (
-            f"Create an execution plan for this request. "
-            f"Return no more than {max_tasks} tasks.\n\n{request}"
+            f"Create an execution plan for ONLY this latest request (the earlier messages are "
+            f"background, do not plan them again). Return no more than {max_tasks} tasks.\n\n{request}"
         ),
     })
 
@@ -172,4 +257,11 @@ def create_plan(provider, model: str, request: str, history=None,
     if response.get("tool_calls"):
         raise TaskPlanError("The planner unexpectedly returned tool calls.")
     payload = _extract_json(response.get("content") or "")
-    return validate_plan(payload, max_tasks=max_tasks)
+    return restrict_to_request(validate_plan(payload, max_tasks=max_tasks), request, history)
+
+
+def create_plan_or_direct(provider, model: str, request: str, history=None, max_tasks: int = 20) -> list[dict]:
+    """create_plan, except that simple requests skip the planner and run as one task."""
+    if not should_plan(request):
+        return single_task(request)
+    return create_plan(provider, model, request, history=history, max_tasks=max_tasks)

@@ -79,7 +79,7 @@ TASKS = [
      and _get("http://localhost:8766/")[0] == 200),
     ("check my computer: tell me the OS, CPU, total RAM and the 5 processes using the most memory",
      None, lambda ws, f, t: bool(t & {"system_info", "list_processes", "run_command"})
-     and "windows" in f.lower() and ("gb" in f.lower() or "mb" in f.lower())),
+     and {"Darwin": "mac", "Windows": "windows"}.get(__import__("platform").system(), "linux") in f.lower() and ("gb" in f.lower() or "mb" in f.lower())),
     ("commit all my work and push it to git",
      lambda ws: _git_setup(ws, with_remote_change=False),
      lambda ws, f, t: "app.py" in _sh(["git", "--git-dir", str(ws.parent / (ws.name + "_remote.git")),

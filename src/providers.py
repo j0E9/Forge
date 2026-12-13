@@ -27,13 +27,29 @@ Supported backends:
 """
 from __future__ import annotations
 
+import http.client
 import json
+import re
+import time
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 
 class AgentError(Exception):
     pass
+
+
+class BadToolCallError(AgentError):
+    """Ollama could not parse the tool call the model wrote. Retrying usually works.
+
+    Ollama reports it two ways: HTTP 500 before any output, or an `{"error": ...}` line inside a
+    stream that already started (HTTP 200)."""
+
+    @property
+    def truncated(self) -> bool:
+        """The model stopped in the middle of the call, rather than writing bad escapes."""
+        text = str(self).lower()
+        return "unexpected end of json" in text or "unexpected eof" in text
 
 
 # Model-name fragments that indicate the model can accept images (vision).
@@ -66,6 +82,12 @@ def _http_json(url: str, payload=None, headers=None, timeout: int = 180, method=
         raise AgentError(f"Request to {url} failed: {e}") from e
 
 
+def model_size_billions(model: str) -> float:
+    """Parameter count from a model name such as gpt-oss:120b or qwen3-30b-a3b (0 when unknown)."""
+    sizes = [float(x) for x in re.findall(r"(?<![0-9A-Za-z.])(\d+(?:\.\d+)?)\s*[bB](?![a-z])", model or "")]
+    return sizes[0] if sizes else 0.0
+
+
 class BaseProvider:
     name = "base"
     requires_key = False
@@ -85,6 +107,14 @@ class BaseProvider:
 # --------------------------------------------------------------------------- #
 # Ollama
 # --------------------------------------------------------------------------- #
+def _json_complete(text: str) -> bool:
+    try:
+        json.loads(text)
+        return True
+    except (ValueError, TypeError):
+        return False
+
+
 class OllamaProvider(BaseProvider):
     name = "ollama"
     requires_key = False
@@ -93,6 +123,8 @@ class OllamaProvider(BaseProvider):
         super().__init__(config)
         self.base_url = config.get("ollama_url", "http://localhost:11434").rstrip("/")
         self.num_ctx = int(config.get("num_ctx", 12288))
+        self._cfg_ctx = self.num_ctx
+        self.last_prompt_tokens = None  # what Ollama says the last prompt really cost
         self.on_progress = None  # optional callback(chars_generated_so_far)
 
     def models(self) -> list[str]:
@@ -113,93 +145,43 @@ class OllamaProvider(BaseProvider):
             "keep_alive": "10m",
             "options": {
                 "temperature": self.temperature,
-                "num_ctx": self.num_ctx,
-                "num_predict": max(4096, self.max_tokens),  # room for whole files in write_file
+                "num_ctx": self.context_for(model),
+                "num_predict": self.output_tokens_for(model),  # room for whole files in write_file
             },
         }
         # Stream so the socket timeout applies per chunk, not to the whole reply:
         # a slow GPU can take minutes to write a large file, which used to time out.
-        req = Request(self.base_url + "/api/chat", data=json.dumps(payload).encode("utf-8"),
-                      headers={"Content-Type": "application/json"})
-        text_parts, tool_call_parts, saw_any, n_chars, checked_at = [], {}, False, 0, 0
-        try:
-            with urlopen(req, timeout=600) as response:
-                for raw_line in response:
-                    line = raw_line.decode("utf-8", errors="replace").strip()
-                    if not line:
-                        continue
-                    try:
-                        chunk = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    saw_any = True
-                    if chunk.get("error"):
-                        raise AgentError(f"Ollama error: {chunk['error']}")
-                    msg = chunk.get("message") or {}
-                    piece = msg.get("content") or ""
-                    text_parts.append(piece)
-                    n_chars += len(piece)
-                    for position, tc in enumerate(msg.get("tool_calls") or []):
-                        index = tc.get("index", position)
-                        part = tool_call_parts.setdefault(index, {
-                            "id": "",
-                            "name": "",
-                            "arguments": None,
-                            "argument_fragments": [],
-                        })
-                        if tc.get("id"):
-                            part["id"] = tc["id"]
-                        fn = tc.get("function") or {}
-                        if fn.get("name"):
-                            part["name"] = fn["name"]
-                        args = fn.get("arguments")
-                        if isinstance(args, str):
-                            part["argument_fragments"].append(args)
-                        elif isinstance(args, dict):
-                            if part["arguments"] is None:
-                                part["arguments"] = {}
-                            if not isinstance(part["arguments"], dict):
-                                raise AgentError("Ollama mixed string and object tool arguments.")
-                            part["arguments"].update(args)
-
-                    if self.on_progress:
-                        self.on_progress(n_chars)
-                    # Abort symbol-soup early instead of generating thousands of junk tokens.
-                    if n_chars >= 160 and n_chars - checked_at >= 160:
-                        checked_at = n_chars
-                        from agent_support import looks_garbled
-                        if not tool_call_parts and looks_garbled("".join(text_parts)):
-                            break
-                    if chunk.get("done"):
-                        break
-        except HTTPError as e:
-            detail = e.read().decode("utf-8", errors="replace")[:2000]
-            raise AgentError(f"HTTP {e.code} from Ollama: {detail}") from e
-        except (URLError, TimeoutError, OSError) as e:
-            raise AgentError(f"Request to Ollama failed: {e}. Is Ollama running (ollama serve)?") from e
-        # Some Ollama/model combinations can finish a stream without returning
-        # message content. Retry that response once using non-streaming mode.
+        body = json.dumps(payload).encode("utf-8")
+        for attempt in range(2):
+            got = self._stream_once(body)
+            text_parts, tool_call_parts, thinking, done, done_reason, saw_any = got
+            if done or tool_call_parts:
+                break
+            # No `done` chunk: Ollama (or the SSH tunnel to it) dropped the stream mid-reply.
+            # A partial reply must not be treated as complete; retry the request once.
+            if self.on_progress:
+                self.on_progress(0)
+            time.sleep(1.5)
+        else:
+            raise AgentError("The connection to Ollama dropped before the reply finished (twice). "
+                             "If Ollama runs on another machine through a tunnel, check the tunnel "
+                             "is up (curl http://localhost:11434/api/version) and try again.")
         streamed_text = "".join(text_parts)
-        if not saw_any or (not streamed_text.strip() and not tool_call_parts):
-            self.on_progress and self.on_progress(0)
-            fallback_payload = dict(payload)
-            fallback_payload["stream"] = False
-            raw = _http_json(
-                self.base_url + "/api/chat",
-                fallback_payload,
-                headers={"Content-Type": "application/json"},
-                timeout=600,
-            )
+        if (not tool_call_parts and not streamed_text.strip() and thinking.strip()
+                and "think" not in payload):
+            # qwen3 & co. sometimes spend the whole turn thinking and stop (done_reason "stop")
+            # with no answer and no tool call; nudging just repeats it. The same turn with
+            # thinking switched off answers. Models that can't switch it off (gpt-oss) 400 here.
             try:
-                fallback_data = json.loads(raw) if raw else {}
-            except json.JSONDecodeError as exc:
-                raise AgentError("Ollama returned invalid JSON in non-streaming fallback.") from exc
-
-            if fallback_data.get("error"):
-                raise AgentError(f"Ollama error: {fallback_data['error']}")
-
-            fallback_message = fallback_data.get("message") or {}
-            return self._normalize(fallback_message)
+                # qwen3 answers when thinking is switched off. gpt-oss cannot switch it off and, without
+                # its reasoning, forgets the task and greets the user instead, so it just gets another try.
+                retry_payload = payload if "gpt-oss" in (model or "").lower() else dict(payload, think=False)
+                retry = self._stream_once(json.dumps(retry_payload).encode("utf-8"))
+            except AgentError:
+                retry = None
+            if retry and (retry[1] or "".join(retry[0]).strip()):
+                text_parts, tool_call_parts, _, done, done_reason, saw_any = retry
+                streamed_text = "".join(text_parts)
 
         tool_calls = []
         for index in sorted(tool_call_parts):
@@ -231,8 +213,108 @@ class OllamaProvider(BaseProvider):
                 "function": {"name": part["name"], "arguments": args},
             })
 
-        data = {"message": {"role": "assistant", "content": streamed_text, "tool_calls": tool_calls}}
-        return self._normalize(data.get("message", {}))
+        out = self._normalize({"role": "assistant", "content": streamed_text, "tool_calls": tool_calls})
+        out["thinking"] = thinking
+        out["done_reason"] = done_reason
+        return out
+
+    def context_for(self, model):
+        """Context window for `model`. The shipped default (12288) means "pick by model size": a 120B model
+        on a big machine needs room to hold the files it reads, while small GPUs keep the small window."""
+        if self.num_ctx != self._cfg_ctx:      # changed at runtime (garbled-output recovery): honour it
+            return self.num_ctx
+        if self._cfg_ctx == 12288:
+            size = model_size_billions(model)
+            return 65536 if size >= 60 else 24576 if size >= 20 else 12288
+        return self.num_ctx
+
+    def output_tokens_for(self, model):
+        if self.max_tokens <= 4096 and self.context_for(model) >= 24576:
+            return 8192                        # big models think a lot and write whole files
+        return max(4096, self.max_tokens)
+
+    def _stream_once(self, body: bytes):
+        req = Request(self.base_url + "/api/chat", data=body, headers={"Content-Type": "application/json"})
+        text_parts, think_parts, tool_call_parts = [], [], {}
+        saw_any, done, done_reason, n_chars, checked_at = False, False, "", 0, 0
+        try:
+            with urlopen(req, timeout=600) as response:
+                for raw_line in response:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    try:
+                        chunk = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    saw_any = True
+                    if chunk.get("error"):
+                        problem = f"Ollama error: {chunk['error']}"
+                        if "error parsing tool call" in problem:
+                            raise BadToolCallError(problem)
+                        raise AgentError(problem)
+                    msg = chunk.get("message") or {}
+                    piece = msg.get("content") or ""
+                    text_parts.append(piece)
+                    # Thinking models (qwen3, gpt-oss) stream reasoning in a separate field.
+                    think = msg.get("thinking") or ""
+                    think_parts.append(think)
+                    n_chars += len(piece) + len(think)
+                    for tc in msg.get("tool_calls") or []:
+                        fn = tc.get("function") or {}
+                        # Ollama sends each COMPLETE call in its own chunk, with the index inside
+                        # `function`. Keying on the position within the chunk (always 0) merged
+                        # write_file + run_command into one corrupted call.
+                        index = fn.get("index", tc.get("index"))
+                        args = fn.get("arguments")
+                        if index is None:
+                            # No index: a string fragment continues the previous call while that
+                            # call's JSON is still incomplete; anything else is a new call.
+                            last = tool_call_parts.get(len(tool_call_parts) - 1)
+                            continuing = (last is not None and isinstance(args, str)
+                                          and last["argument_fragments"]
+                                          and not _json_complete("".join(last["argument_fragments"])))
+                            index = len(tool_call_parts) - (1 if continuing else 0)
+                        part = tool_call_parts.setdefault(index, {
+                            "id": "", "name": "", "arguments": None, "argument_fragments": []})
+                        if tc.get("id"):
+                            part["id"] = tc["id"]
+                        if fn.get("name"):
+                            part["name"] = fn["name"]
+                        if isinstance(args, str):
+                            part["argument_fragments"].append(args)
+                        elif isinstance(args, dict):
+                            if part["arguments"] is None:
+                                part["arguments"] = {}
+                            if not isinstance(part["arguments"], dict):
+                                raise AgentError("Ollama mixed string and object tool arguments.")
+                            part["arguments"].update(args)
+                    if self.on_progress:
+                        self.on_progress(n_chars)
+                    # Abort symbol-soup early instead of generating thousands of junk tokens.
+                    text_len = sum(len(t) for t in text_parts)
+                    if text_len >= 160 and text_len - checked_at >= 160:
+                        checked_at = text_len
+                        from agent_support import looks_garbled
+                        if not tool_call_parts and looks_garbled("".join(text_parts)):
+                            done, done_reason = True, "garbled"
+                            break
+                    if chunk.get("done"):
+                        done, done_reason = True, chunk.get("done_reason") or "stop"
+                        self.last_prompt_tokens = chunk.get("prompt_eval_count")
+                        break
+        except HTTPError as e:
+            detail = e.read().decode("utf-8", errors="replace")[:2000]
+            if e.code == 400 and "does not support tools" in detail:
+                raise AgentError("This model cannot call tools, so it cannot work as an agent. Pick a "
+                                 "tool-capable model (qwen2.5-coder, qwen3, llama3.1, gpt-oss).") from e
+            if e.code == 500 and "error parsing tool call" in detail:
+                raise BadToolCallError(f"HTTP {e.code} from Ollama: {detail}") from e
+            raise AgentError(f"HTTP {e.code} from Ollama: {detail}") from e
+        except (URLError, TimeoutError, OSError, http.client.HTTPException) as e:
+            raise AgentError(f"Request to Ollama failed: {e}. Is Ollama running (ollama serve), "
+                             "or is the tunnel to it up?") from e
+        return text_parts, tool_call_parts, "".join(think_parts), done, done_reason, saw_any
 
     def reload(self, model: str) -> None:
         """Unload the model so the next request loads it fresh. Fixes Ollama's
@@ -253,7 +335,7 @@ class OllamaProvider(BaseProvider):
                       "images": [img["data"] for img in m["images"] if img.get("data")]}
                 out.append(wm)
             else:
-                out.append({k: v for k, v in m.items() if k != "images"})
+                out.append({k: v for k, v in m.items() if k != "images" and not k.startswith("_")})
         return out
 
     @staticmethod
@@ -432,17 +514,27 @@ class AnthropicProvider(BaseProvider):
                 system_text += (("\n" if system_text else "") + (m.get("content") or ""))
             elif role == "user":
                 flush_tool_results()
-                content = [{"type": "text", "text": m.get("content", "")}]
+                # The API rejects empty text blocks (an image sent with no words did that).
+                text = m.get("content") or ""
+                content = [{"type": "text", "text": text}] if text.strip() else []
                 for img in m.get("images") or []:
                     content.append({"type": "image", "source": {
                         "type": "base64", "media_type": img.get("media_type", "image/png"),
                         "data": img["data"]}})
-                wire.append({"role": "user", "content": content})
+                wire.append({"role": "user", "content": content or [{"type": "text", "text": "(empty message)"}]})
             elif role == "assistant":
                 flush_tool_results()
+                calls = m.get("tool_calls") or []
+                raw = m.get("_anthropic_content")
+                # Replay Claude's own content blocks unchanged (thinking blocks included):
+                # current models always think and expect those blocks back as they were.
+                if raw and [b.get("id") for b in raw if b.get("type") == "tool_use"] == \
+                        [c.get("id") for c in calls]:
+                    wire.append({"role": "assistant", "content": raw})
+                    continue
                 blocks = []
                 text = m.get("content") or ""
-                if text:
+                if text.strip():
                     blocks.append({"type": "text", "text": text})
                 for i, c in enumerate(m.get("tool_calls") or []):
                     blocks.append({"type": "tool_use",
@@ -450,30 +542,32 @@ class AnthropicProvider(BaseProvider):
                                    "name": c["function"]["name"],
                                    "input": c["function"].get("arguments", {})})
                 if not blocks:
-                    blocks = [{"type": "text", "text": ""}]
+                    blocks = [{"type": "text", "text": "(no reply)"}]
                 wire.append({"role": "assistant", "content": blocks})
             elif role == "tool":
                 pending_tool_results.append({
                     "type": "tool_result",
                     "tool_use_id": m.get("tool_call_id", m.get("tool_name", "")),
-                    "content": m.get("content", ""),
+                    "content": m.get("content") or "(no output)",
                 })
         flush_tool_results()
         return system_text, wire
 
     def chat(self, model: str, messages: list[dict], tools: list[dict]) -> dict:
         system_text, wire = self._to_wire_messages(messages)
+        # No `temperature`: current Claude models (Opus 5.5/5, Fable, Sonnet 5.5, Haiku 5.5) reject
+        # it with HTTP 400. Thinking is always on for them, so leave room for it in max_tokens
+        # (16000 keeps a non-streaming request comfortably under the timeout).
         payload = {
             "model": model,
             "system": system_text,
             "messages": wire,
-            "max_tokens": self.max_tokens,
-            "temperature": self.temperature,
+            "max_tokens": max(self.max_tokens, 16000),
         }
         if tools:
             payload["tools"] = self._to_wire_tools(tools)
         raw = _http_json(self.base_url + "/v1/messages", payload,
-                         headers=self._headers(), timeout=300)
+                         headers=self._headers(), timeout=600)
         try:
             data = json.loads(raw)
         except json.JSONDecodeError as e:
@@ -488,7 +582,17 @@ class AnthropicProvider(BaseProvider):
                 calls.append({"id": block.get("id", f"call_{i}"),
                               "function": {"name": block.get("name", ""),
                                            "arguments": block.get("input", {})}})
-        return {"role": "assistant", "content": "".join(text_parts), "tool_calls": calls}
+        stop = data.get("stop_reason") or ""
+        if stop == "refusal":
+            details = data.get("stop_details") or {}
+            raise AgentError("Claude declined this request (safety refusal"
+                             + (f", category: {details.get('category')}" if details.get("category") else "")
+                             + "). Rephrase the task or pick another model.")
+        return {"role": "assistant", "content": "".join(text_parts), "tool_calls": calls,
+                "thinking": "".join(b.get("thinking") or "" for b in data.get("content") or []
+                                    if b.get("type") == "thinking"),
+                "done_reason": "length" if stop == "max_tokens" else (stop or "stop"),
+                "_anthropic_content": data.get("content") or []}
 
 
 # ---------------------------------------------------------------------------

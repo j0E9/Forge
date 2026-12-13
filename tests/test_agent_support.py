@@ -118,9 +118,11 @@ class CompactTests(unittest.TestCase):
                 {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "write_file", "arguments": {"path": "a", "content": "x" * 5000}}}]}]
         msgs += [{"role": "tool", "content": "y" * 5000} for _ in range(6)]
         msgs.append({"role": "assistant", "content": "last"})
-        s.compact_messages(msgs, keep_recent=2)
+        s.compact_messages(msgs, keep_recent=2, budget_tokens=3000)  # context is full
         self.assertLess(len(msgs[1]["tool_calls"][0]["function"]["arguments"]["content"]), 200)
-        self.assertLess(len(msgs[2]["content"]), 500)
+        self.assertLess(len(msgs[2]["content"]), 600)
+        self.assertIn("call the tool again", msgs[2]["content"])
+        self.assertEqual(len(msgs[-2]["content"]), 5000)  # the newest results stay whole
         self.assertEqual(len(msgs[-2]["content"]), 5000)
 
 

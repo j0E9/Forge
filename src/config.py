@@ -71,8 +71,7 @@ OPENAI_MODEL_SUGGESTIONS = [
     "qwen/qwen-2.5-coder-32b-instruct", "google/gemini-2.0-flash-001",
 ]
 ANTHROPIC_MODEL_SUGGESTIONS = [
-    "claude-3-5-sonnet-latest", "claude-3-5-haiku-latest",
-    "claude-3-7-sonnet-latest", "claude-opus-4-latest", "claude-sonnet-4-latest",
+    "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2",
 ]
 
 

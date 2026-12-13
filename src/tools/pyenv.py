@@ -12,6 +12,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 VENV_NAMES = (".venv", "venv", "env")
@@ -61,6 +62,31 @@ def ensure_venv(root: Path) -> tuple[Path | None, str]:
     return target, f"Created virtualenv {target}"
 
 
+def _python_shim_dir(path: str) -> str | None:
+    if os.name == "nt" or shutil.which("python", path=path):
+        return None
+    py3 = shutil.which("python3", path=path)
+    if not py3:
+        return None
+    shim = Path(tempfile.gettempdir()) / f"forge-pyshim-{os.getuid()}"
+    # Wrapper scripts, not symlinks: macOS's /usr/bin/python3 is an xcode-select launcher
+    # that dispatches on its invoked name, so a symlink called `python` fails with
+    # "xcode-select: Failed to locate 'python'" (exit 72).
+    wrappers = {"python": f'#!/bin/sh\nexec "{py3}" "$@"\n',
+                "pip": f'#!/bin/sh\nexec "{py3}" -m pip "$@"\n'}
+    try:
+        shim.mkdir(exist_ok=True)
+        for name, body in wrappers.items():
+            f = shim / name
+            if f.is_symlink() or not f.is_file() or f.read_text() != body:
+                f.unlink(missing_ok=True)
+                f.write_text(body)
+                f.chmod(0o755)
+    except OSError:
+        return None
+    return str(shim)
+
+
 def workspace_env(root: Path) -> dict:
     """os.environ with the workspace venv activated (if there is one)."""
     env = os.environ.copy()
@@ -86,5 +112,10 @@ def workspace_env(root: Path) -> dict:
     env["PATH"] = os.pathsep.join(dict.fromkeys(
         entry for entry in path_entries + existing.split(os.pathsep) if entry
     ))
+    # macOS ships only `python3`/`pip3`. In the packaged Forge.app (frozen) nothing above
+    # provides `python`, so every `python file.py` the model runs failed with exit 127.
+    shim = _python_shim_dir(env["PATH"])
+    if shim:
+        env["PATH"] = shim + os.pathsep + env["PATH"]
     env.setdefault("PYTHONIOENCODING", "utf-8")
     return env

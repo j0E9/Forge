@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import json
 
-from task_planner import create_plan
+from task_planner import TaskPlanError, create_plan, single_task
 
 
 class TaskCoordinator:
@@ -93,12 +93,23 @@ class TaskCoordinator:
                 # The current user request is already in history in Forge.
                 # Exclude it so the planner does not receive it twice.
                 planner_history = self.history[:-1] if self.history else []
-                self.plan = self.plan_factory(
-                    self.provider,
-                    self.model,
-                    self.request,
-                    history=planner_history,
-                )
+                # A garbled plan from the model must not kill the run: retry once, then do the
+                # request as a single task.
+                for attempt in range(2):
+                    try:
+                        self.plan = self.plan_factory(
+                            self.provider,
+                            self.model,
+                            self.request,
+                            history=planner_history,
+                        )
+                        break
+                    except TaskPlanError as exc:
+                        self._event("log", text=(
+                            f"The planner returned an unusable plan ({exc}). "
+                            + ("Trying once more." if attempt == 0 else "Running the request as one task instead.")))
+                else:
+                    self.plan = single_task(self.request)
                 self.current_index = 0
                 self.current_checkpoint = None
                 self.results = []
