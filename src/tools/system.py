@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import platform
+from pathlib import Path
 import re
 import shutil
 import socket
@@ -23,6 +24,13 @@ def _run(cmd: list[str], timeout: int = 20) -> str:
         return ((p.stdout or "") + (p.stderr or "")).strip()
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
         return f"(command failed: {exc})"
+
+
+def _os_label(uname) -> str:
+    if uname.system == "Darwin":
+        ver = platform.mac_ver()[0]
+        return f"macOS {ver} (Darwin {uname.release})" if ver else f"macOS (Darwin {uname.release})"
+    return f"{uname.system} {uname.release} ({uname.version})"
 
 
 class SystemTools:
@@ -46,7 +54,7 @@ class SystemTools:
         lines = [
             "System information:",
             f"  Hostname: {socket.gethostname()}",
-            f"  OS: {uname.system} {uname.release} ({uname.version})",
+            f"  OS: {_os_label(uname)}",
             f"  Machine: {uname.machine}   Processor: {uname.processor}",
             f"  CPU cores (logical): {os.cpu_count()}",
             f"  Python: {sys.version.split()[0]} ({sys.executable})",
@@ -76,6 +84,23 @@ class SystemTools:
                              f"{m.ullAvailPhys/1024**3:.1f} GB available ({m.dwMemoryLoad}% used)")
             except Exception:  # noqa: BLE001
                 pass
+        elif platform.system() == "Darwin":
+            # RAM and CPU name used to be reported on Windows only ("Total RAM: Not reported").
+            cpu = _run(["sysctl", "-n", "machdep.cpu.brand_string"]).strip()
+            if cpu:
+                lines.insert(4, f"  CPU: {cpu}")
+            try:
+                total = int(_run(["sysctl", "-n", "hw.memsize"]).strip())
+                lines.append(f"  RAM: {total/1024**3:.1f} GB total")
+            except ValueError:
+                pass
+        elif platform.system() == "Linux":
+            try:
+                info = dict(l.split(":", 1) for l in Path("/proc/meminfo").read_text().splitlines() if ":" in l)
+                tot, avail = (int(info[k].split()[0]) / 1024**2 for k in ("MemTotal", "MemAvailable"))
+                lines.append(f"  RAM: {tot:.1f} GB total, {avail:.1f} GB available")
+            except (OSError, KeyError, ValueError):
+                pass
         try:
             u = shutil.disk_usage(os.environ.get("SystemDrive", "C:") + "\\" if platform.system() == "Windows" else "/")
             lines.append(f"  System disk: {u.free/1024**3:.1f} GB free of {u.total/1024**3:.1f} GB")
@@ -95,29 +120,71 @@ class SystemTools:
                         continue
                     kb = int(re.sub(r"[^0-9]", "", mem) or 0)
                     rows.append((kb, f"  {pid:>7}  {kb / 1024:>10.1f} MB  {pname}"))
-            # Sorted by memory (largest first) and capped: small models can't sort 300 rows,
-            # and the full list wastes thousands of tokens.
+
             rows.sort(key=lambda r: r[0], reverse=True)
             limit = 200 if name_filter else 40
-            header = f"Processes sorted by memory, largest first (top {min(limit, len(rows))} of {len(rows)}):\n" \
-                     "      PID       Memory  Name"
-            return header + "\n" + "\n".join([r[1] for r in rows[:limit]] or ["  (none matched)"])
-        out = _run(["ps", "-eo", "pid,comm,%mem,%cpu", "--sort=-%mem"])
-        if name_filter:
-            out = "\n".join(l for l in out.splitlines() if name_filter.lower() in l.lower())
-        return "Processes:\n" + out[:MAX_OUT]
+            header = (
+                f"Processes sorted by memory, largest first "
+                f"(top {min(limit, len(rows))} of {len(rows)}):\n"
+                "      PID       Memory  Name"
+            )
+            return header + "\n" + "\n".join(
+                [r[1] for r in rows[:limit]] or ["  (none matched)"]
+            )
+
+        # macOS and Linux both support this ps format. Sort in Python
+        # because macOS's BSD ps does not support GNU --sort.
+        out = _run(["ps", "-A", "-o", "pid=", "-o", "%mem=", "-o", "%cpu=", "-o", "comm="])
+        rows = []
+
+        for line in out.splitlines():
+            parts = line.split(None, 3)
+            if len(parts) < 4:
+                continue
+            pid, mem, cpu, command = parts
+            if name_filter and name_filter.lower() not in command.lower():
+                continue
+            try:
+                rows.append((float(mem), f"{pid:>7}  {mem:>6}%  {cpu:>6}%  {command}"))
+            except ValueError:
+                continue
+
+        rows.sort(key=lambda row: row[0], reverse=True)
+        limit = 200 if name_filter else 40
+        header = (
+            f"Processes sorted by memory, largest first "
+            f"(top {min(limit, len(rows))} of {len(rows)}):\n"
+            "    PID    Memory     CPU  Command"
+        )
+        return header + "\n" + "\n".join(
+            [row[1] for row in rows[:limit]] or ["  (none matched)"]
+        )
 
     def network_interfaces(self) -> str:
         if platform.system() == "Windows":
             return "Network configuration:\n" + _run(["ipconfig", "/all"])[:MAX_OUT]
-        out = _run(["ip", "addr"])
-        if out.startswith("(command failed"):
+
+        if platform.system() == "Darwin":
             out = _run(["ifconfig"])
+        else:
+            out = _run(["ip", "addr"])
+            if out.startswith("(command failed"):
+                out = _run(["ifconfig"])
+
         return "Network configuration:\n" + out[:MAX_OUT]
 
     def list_connections(self) -> str:
         if platform.system() == "Windows":
             return "Active connections (netstat -ano):\n" + _run(["netstat", "-ano"])[:MAX_OUT]
+
+        if platform.system() == "Darwin":
+            # BSD/macOS netstat does not support Linux's -p/-u/-t combination.
+            return "Active connections (netstat -an):\n" + _run(["netstat", "-an"])[:MAX_OUT]
+
+        # Many current distros ship iproute2's `ss` but not net-tools' `netstat`.
+        out = _run(["ss", "-tunap"])
+        if not out.startswith("(command failed"):
+            return "Active connections (ss -tunap):\n" + out[:MAX_OUT]
         return "Active connections (netstat):\n" + _run(["netstat", "-tunap"])[:MAX_OUT]
 
     def get_env(self, name: str) -> str:

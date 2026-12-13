@@ -73,7 +73,7 @@ class ConnectorTools:
                     p = p.resolve()
                     if not p.is_dir():
                         return (f"ERROR: project path {proj!r} is not a folder on this PC. Pass the full "
-                                f"path to the project you want to act on (e.g. E:\\CodingProjects\\MyApp).")
+                                f"path to the project you want to act on (use its full native filesystem path).")
                     self._active_project = p
                 elif getattr(self, "_active_project", None):
                     p = self._active_project
@@ -115,7 +115,7 @@ class ConnectorTools:
             p = subprocess.run(cmd, cwd=str(cwd or self.root), capture_output=True, text=True, errors="replace",
                                timeout=timeout, env=env)
         except FileNotFoundError:
-            return 127, "git is not installed or not on PATH. Install Git for Windows: https://git-scm.com"
+            return 127, "Git is not installed or not on PATH. Install Git from https://git-scm.com and ensure it is available on PATH."
         except subprocess.TimeoutExpired:
             return 124, f"git {' '.join(args[:2])} timed out after {timeout}s (network or credential prompt?)"
         out = ((p.stdout or "") + ("\n" + p.stderr if p.stderr else "")).strip()
@@ -128,7 +128,7 @@ class ConnectorTools:
         return Path(out.strip().splitlines()[-1]).resolve()
 
     def _is_repo(self) -> bool:
-        """True only for a real project repo. A repo rooted at a drive (C:\\) or the user's home
+        """True only for a real project repo. A repo rooted at a filesystem root (C:\\) or the user's home
         folder is an accident - committing there would sweep up the whole disk."""
         top = self._repo_root()
         if top is None:
@@ -975,7 +975,7 @@ _DEFS = {
 
 _PROJECT_PROP = {"type": "string",
                  "description": "Optional full path to the project folder to run git in "
-                                "(e.g. E:\\\\CodingProjects\\\\MyApp). Pass this whenever the user names a "
+                                "using the computer native filesystem path. Pass this whenever the user names a "
                                 "specific project or path to act on, so git runs in THAT repository "
                                 "instead of the default workspace."}
 

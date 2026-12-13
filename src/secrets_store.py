@@ -10,14 +10,23 @@ import base64
 import json
 import os
 import sys
+import subprocess
+from pathlib import Path
 
 import config as app_config
 
 _FILE = "secrets.json"
 
 
+def _using_test_file() -> bool:
+    return os.environ.get("FORGE_TESTING") == "1" and bool(
+        os.environ.get("FORGE_TEST_SECRETS_FILE")
+    )
+
+
 def _path():
-    return app_config.config_dir() / _FILE
+    test_file = os.environ.get("FORGE_TEST_SECRETS_FILE") if _using_test_file() else None
+    return Path(test_file) if test_file else app_config.config_dir() / _FILE
 
 
 if sys.platform == "win32":
@@ -65,7 +74,22 @@ def _load() -> dict:
         return {}
 
 
+def _keychain_get(name: str) -> str:
+    try:
+        result = subprocess.run(
+            ["security", "find-generic-password",
+             "-s", "Forge.LocalAICodeAgent", "-a", name, "-w"],
+            capture_output=True, text=True, timeout=10
+        )
+        return result.stdout.rstrip("\r\n") if result.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
 def get(name: str) -> str:
+    if sys.platform == "darwin" and not _using_test_file():
+        return _keychain_get(name)
+
     raw = _load().get(name)
     if not raw:
         return ""
@@ -76,11 +100,37 @@ def get(name: str) -> str:
 
 
 def set(name: str, value: str) -> None:  # noqa: A001 - mirrors dict API
+    if sys.platform == "darwin" and not _using_test_file():
+        if value:
+            command = [
+                "security", "add-generic-password", "-U",
+                "-s", "Forge.LocalAICodeAgent", "-a", name, "-w", value
+            ]
+        else:
+            command = [
+                "security", "delete-generic-password",
+                "-s", "Forge.LocalAICodeAgent", "-a", name
+            ]
+
+        try:
+            result = subprocess.run(
+                command, capture_output=True, text=True, timeout=15
+            )
+            # Deleting a missing item is already the desired state.
+            if value and result.returncode != 0:
+                raise OSError("Could not save the credential in macOS Keychain.")
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise OSError("Could not update macOS Keychain.") from exc
+        return
+
     data = _load()
     if value:
-        data[name] = base64.b64encode(_protect(value.encode("utf-8"))).decode("ascii")
+        data[name] = base64.b64encode(
+            _protect(value.encode("utf-8"))
+        ).decode("ascii")
     else:
         data.pop(name, None)
+
     p = _path()
     p.write_text(json.dumps(data, indent=2), encoding="utf-8")
     if os.name != "nt":
@@ -88,4 +138,4 @@ def set(name: str, value: str) -> None:  # noqa: A001 - mirrors dict API
 
 
 def has(name: str) -> bool:
-    return bool(_load().get(name))
+    return bool(get(name))

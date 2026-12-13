@@ -169,7 +169,8 @@ def _find_browser() -> str | None:
     # Edge is Chromium-based and speaks CDP too.
     for c in [r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
               r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-              shutil.which("msedge")]:
+              shutil.which("msedge"),
+              "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"]:
         if c and Path(c).exists():
             return c
     return None

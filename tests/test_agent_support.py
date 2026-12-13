@@ -86,6 +86,31 @@ class ClassifierTests(unittest.TestCase):
         crash = {x["function"]["name"] for x in s.select_tools(SCHEMAS, "my RDR 2 is continuously crashing")}
         self.assertIn("system_info", crash)
 
+    def test_android_emulator_request_selects_android_tools(self):
+        names = {x["function"]["name"] for x in s.select_tools(
+            SCHEMAS,
+            "Build the Android app from my GitHub repository and run it on the emulator"
+        )}
+        for tool in ("github_list_repos", "git_clone", "android_build",
+                     "adb_devices", "adb_install", "adb_launch", "adb_logcat"):
+            self.assertIn(tool, names)
+
+    def test_generic_github_build_request_does_not_assume_android(self):
+        names = {x["function"]["name"] for x in s.select_tools(
+            SCHEMAS, "Find my repository on GitHub, clone it, and build the app"
+        )}
+        self.assertIn("github_list_repos", names)
+        self.assertIn("git_clone", names)
+        self.assertNotIn("android_build", names)
+
+    def test_android_project_files_enable_android_tools(self):
+        names = {x["function"]["name"] for x in s.select_tools(
+            SCHEMAS,
+            "Inspect the cloned project. Found settings.gradle, build.gradle and AndroidManifest.xml"
+        )}
+        for tool in ("android_build", "adb_devices", "adb_install", "adb_launch"):
+            self.assertIn(tool, names)
+
 
 class CompactTests(unittest.TestCase):
     def test_old_tool_output_and_file_bodies_shrink(self):
@@ -93,9 +118,11 @@ class CompactTests(unittest.TestCase):
                 {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "write_file", "arguments": {"path": "a", "content": "x" * 5000}}}]}]
         msgs += [{"role": "tool", "content": "y" * 5000} for _ in range(6)]
         msgs.append({"role": "assistant", "content": "last"})
-        s.compact_messages(msgs, keep_recent=2)
+        s.compact_messages(msgs, keep_recent=2, budget_tokens=3000)  # context is full
         self.assertLess(len(msgs[1]["tool_calls"][0]["function"]["arguments"]["content"]), 200)
-        self.assertLess(len(msgs[2]["content"]), 500)
+        self.assertLess(len(msgs[2]["content"]), 600)
+        self.assertIn("call the tool again", msgs[2]["content"])
+        self.assertEqual(len(msgs[-2]["content"]), 5000)  # the newest results stay whole
         self.assertEqual(len(msgs[-2]["content"]), 5000)
 
 
@@ -107,6 +134,59 @@ class SupervisorTests(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def test_grade_describes_checks_without_overclaiming(self):
+        grade = self.sup.grade(["file check"], [])
+        self.assertEqual(
+            grade,
+            "✓ checks passed — 1 independent check(s), no issues found",
+        )
+
+    def test_exact_bullet_count_is_enforced(self):
+        task = "Summarize the result in exactly 3 bullets."
+
+        good = "## Summary\n- First\n- Second\n- Third"
+        ok, _, problems = self.sup.review(task, good, set())
+        self.assertTrue(ok, problems)
+
+        for count in (2, 4):
+            with self.subTest(count=count):
+                answer = "## Summary\n" + "\n".join(
+                    f"- Item {i}" for i in range(count)
+                )
+                ok, _, problems = self.sup.review(task, answer, set())
+                self.assertFalse(ok)
+                self.assertTrue(any("exactly 3 bullet points" in p for p in problems))
+
+    def test_explicit_heading_is_enforced(self):
+        task = "Include the heading 'Summary' in your response."
+
+        ok, _, problems = self.sup.review(task, "# Summary\nThe result is ready.", set())
+        self.assertTrue(ok, problems)
+
+        ok, _, problems = self.sup.review(task, "The result is ready.", set())
+        self.assertFalse(ok)
+        self.assertTrue(any("missing the required heading 'Summary'" in p for p in problems))
+
+    def test_unrequested_format_is_not_enforced(self):
+        ok, _, problems = self.sup.review(
+            "Explain the result in a short paragraph.",
+            "The operation completed successfully.",
+            set(),
+        )
+        self.assertTrue(ok, problems)
+
+    def test_original_request_format_does_not_leak_into_other_subtask(self):
+        task = (
+            "Original user request:\nSummarize the project in exactly 3 bullets."
+            "\n\nCurrent subtask: Find the installation command"
+            "\nLocate and report the installation command."
+            "\n\nOnly perform this subtask. Do not redo unrelated tasks."
+        )
+        ok, _, problems = self.sup.review(
+            task, "Installation command: `python src/app.py`", {"read_file"}
+        )
+        self.assertTrue(ok, problems)
 
     def test_nothing_created_fails(self):
         ok, _, probs = self.sup.review("create a login page", "Here is the code...", set())

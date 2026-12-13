@@ -12,6 +12,7 @@ Results are filtered by an optional app name ("RDR 2" also matches "RDR2.exe").
 from __future__ import annotations
 
 import json
+import platform
 import re
 import subprocess
 
@@ -97,6 +98,12 @@ def _app_keys(app: str) -> list[str]:
 
 
 def diagnose_crashes(app: str = "", days: int = 14) -> str:
+    if platform.system() != "Windows":
+        return (
+            "Windows crash diagnostics are not available on this operating system. "
+            "Use system_info, list_processes, and native system logs instead."
+        )
+
     days = max(1, min(int(days or 14), 90))
     try:
         p = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",

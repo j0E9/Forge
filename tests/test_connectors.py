@@ -14,7 +14,11 @@ class ConnectorTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         base = Path(self.tmp.name)
         self._old_appdata = os.environ.get("APPDATA")
-        os.environ["APPDATA"] = str(base / "appdata")  # isolated config + secrets
+        self._old_testing = os.environ.get("FORGE_TESTING")
+        self._old_secrets_file = os.environ.get("FORGE_TEST_SECRETS_FILE")
+        os.environ["APPDATA"] = str(base / "appdata")
+        os.environ["FORGE_TESTING"] = "1"
+        os.environ["FORGE_TEST_SECRETS_FILE"] = str(base / "secrets.json")
         import config
         cfg = config.load()
         cfg.update({"git_name": "Test Bot", "git_email": "bot@example.invalid"})
@@ -28,6 +32,14 @@ class ConnectorTests(unittest.TestCase):
         self.t = ConnectorTools(self.ws, lambda kind, detail: self.approvals.append(kind) or True, lambda *_: None)
 
     def tearDown(self):
+        if self._old_testing is None:
+            os.environ.pop("FORGE_TESTING", None)
+        else:
+            os.environ["FORGE_TESTING"] = self._old_testing
+        if self._old_secrets_file is None:
+            os.environ.pop("FORGE_TEST_SECRETS_FILE", None)
+        else:
+            os.environ["FORGE_TEST_SECRETS_FILE"] = self._old_secrets_file
         if self._old_appdata is None:
             os.environ.pop("APPDATA", None)
         else:
@@ -72,8 +84,7 @@ class ConnectorTests(unittest.TestCase):
         self.assertNotIn("SUPERSECRET", out)
         self.assertNotIn("SUPERSECRET", (self.ws / ".git" / "config").read_text(encoding="utf-8"))
         self.assertIn("***", t._scrub("token ghp_SUPERSECRET123 and https://user:pw@github.com/x"))
-        self.assertNotIn("SUPERSECRET", (Path(os.environ["APPDATA"]) / "LocalAICodeAgent" / "secrets.json")
-                         .read_text(encoding="utf-8"))
+        self.assertNotIn("SUPERSECRET", Path(os.environ["FORGE_TEST_SECRETS_FILE"]).read_text(encoding="utf-8"))
 
     def test_unconfigured_github_and_email_explain_setup(self):
         self.assertIn("Connectors", self.t.call("github_list_repos", {}))

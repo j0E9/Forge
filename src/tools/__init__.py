@@ -15,6 +15,7 @@ from tools import browser as browser_mod
 from tools import connectors as connectors_mod
 from tools import crashdiag as crashdiag_mod
 from tools import docs as docs_mod
+from tools import extras as extras_mod
 from tools import hosting as hosting_mod
 from tools import orchestrator as orchestrator_mod
 from tools import remote as remote_mod
@@ -39,6 +40,7 @@ class ToolRegistry:
         self.security = security_mod.SecurityTools(approval, log, is_authorized)
         self.remote = remote_mod.RemoteTools(root, approval, log)
         self.docs = docs_mod.DocTools(root, approval, log)
+        self.extras = extras_mod.ExtraTools(root, approval, log)
         self.browser = browser_mod.BrowserTools(root, approval, log)
         self.supervisor = supervisor_mod.SupervisorTools(self)
         self.crashdiag = crashdiag_mod.CrashDiagTools()
@@ -62,6 +64,8 @@ class ToolRegistry:
             self._routes[schema["function"]["name"]] = self.remote
         for schema in docs_mod.SCHEMAS:
             self._routes[schema["function"]["name"]] = self.docs
+        for schema in extras_mod.SCHEMAS:
+            self._routes[schema["function"]["name"]] = self.extras
         for schema in browser_mod.SCHEMAS:
             self._routes[schema["function"]["name"]] = self.browser
         for schema in orchestrator_mod.SCHEMAS:
@@ -83,7 +87,7 @@ class ToolRegistry:
         return (list(workspace_mod.SCHEMAS) + list(web_mod.SCHEMAS) +
                 list(hosting_mod.SCHEMAS) + list(system_mod.SCHEMAS) +
                 list(security_mod.SCHEMAS) + list(remote_mod.SCHEMAS) +
-                list(docs_mod.SCHEMAS) + list(browser_mod.SCHEMAS) +
+                list(docs_mod.SCHEMAS) + list(extras_mod.SCHEMAS) + list(browser_mod.SCHEMAS) +
                 list(orchestrator_mod.SCHEMAS) + list(supervisor_mod.SCHEMAS) +
                 list(crashdiag_mod.SCHEMAS) + list(connectors_mod.SCHEMAS))
 

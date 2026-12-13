@@ -8,6 +8,8 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import signal
+import time
 import subprocess
 import sys
 import webbrowser
@@ -76,7 +78,7 @@ class WorkspaceTools:
         try:
             if name == "list_files": return self.list_files(args.get("path", "."))
             if name == "list_drives": return self.list_drives()
-            if name == "read_file": return self.read_file(args["path"])
+            if name == "read_file": return self.read_file(args["path"], args.get("line_start"), args.get("line_end"))
             if name == "search_files": return self.search_files(args["query"], args.get("path", "."))
             if name == "find_folder": return self.find_folder(args["name"], args.get("start_path", "."))
             if name == "install_dependency": return self.install_dependency(args["manager"], args["package"])
@@ -109,7 +111,15 @@ class WorkspaceTools:
     # ----- read tools ------------------------------------------------------
     IGNORED = {".git", ".venv", ".build-venv", "venv", "env", "node_modules",
                "__pycache__", "dist", "build", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
-    _STOPWORDS = {"the", "a", "an", "my", "file", "folder", "that", "this", "for", "to", "in",
+    _JUNK_SUFFIXES = (".bak", ".orig", ".rej", ".swp", ".tmp", "~", ".pyc", ".min.js", ".min.css")
+    _JUNK_NAMES = {"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock"}
+
+    @classmethod
+    def _is_junk(cls, name: str) -> bool:
+        low = name.casefold()
+        return low.endswith(cls._JUNK_SUFFIXES) or low in cls._JUNK_NAMES or ".before_" in low or ".localqwen" in low
+
+    _STOPWORDS = {"the", "a", "an", "my", "file", "folder", "project", "that", "this", "for", "to", "in",
                   "of", "and", "with", "please", "find", "where", "is", "it", "on", "about",
                   "locate", "open", "named", "called", "search", "look", "me", "some"}
     _TEXT_EXT = {".py", ".js", ".ts", ".tsx", ".jsx", ".html", ".htm", ".css", ".scss", ".md",
@@ -133,7 +143,10 @@ class WorkspaceTools:
             if len(lines) >= 500: break
         return "\n".join(lines) or "(empty directory)"
 
-    def read_file(self, relative: str) -> str:
+    def read_file(self, relative: str, line_start: int | None = None,
+                  line_end: int | None = None) -> str:
+        if line_start is not None or line_end is not None:
+            return self.read_lines(relative, line_start or 1, line_end or 0)
         p = self.resolve_read_path(relative)
         if not p.is_file(): return f"Not a file: {relative}"
         if p.stat().st_size > MAX_FILE_BYTES:
@@ -145,7 +158,7 @@ class WorkspaceTools:
         if not base.exists(): return f"Not found: {relative}"
         hits, count = [], 0
         for p in base.rglob("*"):
-            if not p.is_file() or any(part in self.IGNORED for part in p.parts): continue
+            if not p.is_file() or any(part in self.IGNORED for part in p.parts) or self._is_junk(p.name): continue
             try:
                 if p.stat().st_size > MAX_FILE_BYTES: continue
                 text = p.read_text(encoding="utf-8")
@@ -190,16 +203,57 @@ class WorkspaceTools:
 
     def list_drives(self) -> str:
         results = []
+
+        if sys.platform == "darwin":
+            drives = [Path("/")]
+            volumes = Path("/Volumes")
+            if volumes.is_dir():
+                drives.extend(sorted(
+                    (p for p in volumes.iterdir()
+                     if p.is_dir() and os.path.ismount(p)),
+                    key=lambda p: p.name.casefold(),
+                ))
+
+            for drive in drives:
+                try:
+                    u = shutil.disk_usage(drive)
+                    results.append(
+                        f"Volume {drive}:\n"
+                        f"  Total: {u.total/1024**3:.2f} GB\n"
+                        f"  Used:  {u.used/1024**3:.2f} GB\n"
+                        f"  Free:  {u.free/1024**3:.2f} GB"
+                    )
+                except OSError as exc:
+                    results.append(
+                        f"Volume {drive}:\n  Unable to inspect storage: {exc}"
+                    )
+
+            return (
+                "Available macOS volumes:\n\n" + "\n\n".join(results)
+                if results else "No accessible volumes."
+            )
+
         for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
             drive = Path(f"{letter}:/")
-            if not drive.exists(): continue
+            if not drive.exists():
+                continue
             try:
                 u = shutil.disk_usage(drive)
-                results.append(f"Drive {letter}:\\\n  Total: {u.total/1024**3:.2f} GB\n"
-                               f"  Used:  {u.used/1024**3:.2f} GB\n  Free:  {u.free/1024**3:.2f} GB")
+                results.append(
+                    f"Drive {letter}:\\\\\\n"
+                    f"  Total: {u.total/1024**3:.2f} GB\\n"
+                    f"  Used:  {u.used/1024**3:.2f} GB\\n"
+                    f"  Free:  {u.free/1024**3:.2f} GB"
+                )
             except OSError as exc:
-                results.append(f"Drive {letter}:\\\n  Unable to inspect storage: {exc}")
-        return "Available Windows drives:\n\n" + "\n\n".join(results) if results else "No accessible drives."
+                results.append(
+                    f"Drive {letter}:\\\\\\n  Unable to inspect storage: {exc}"
+                )
+
+        return (
+            "Available Windows drives:\\n\\n" + "\\n\\n".join(results)
+            if results else "No accessible drives."
+        )
 
     # ----- smart location / navigation ------------------------------------
     def _scope_roots(self, scope: str):
@@ -209,15 +263,37 @@ class WorkspaceTools:
         if s in ("home", "user", "profile"):
             return [Path.home()], "home"
         if s in ("drives", "everywhere", "all", "system", "computer"):
-            roots = [Path(f"{c}:/") for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ" if Path(f"{c}:/").exists()]
+            if sys.platform == "darwin":
+                roots = [Path("/Users")]
+                volumes = Path("/Volumes")
+                if volumes.is_dir():
+                    roots.extend(
+                        p for p in volumes.iterdir()
+                        if p.is_dir() and os.path.ismount(p)
+                    )
+            elif sys.platform == "win32":
+                roots = [
+                    Path(f"{c}:/") for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                    if Path(f"{c}:/").exists()
+                ]
+            else:
+                roots = [Path.home()]
+                for parent in (Path("/mnt"), Path("/media")):
+                    if parent.is_dir():
+                        roots.extend(
+                            p for p in parent.iterdir()
+                            if p.is_dir() and os.path.ismount(p)
+                        )
             return (roots or [self.root]), "drives"
         return [self.resolve_read_path(scope)], "path"
 
-    def locate(self, query: str, scope: str = "workspace", max_results: int = 12) -> str:
+    def locate(self, query: str, scope: str = "workspace", max_results: int = 12, path: str | None = None) -> str:
         """Find a file/folder from a vague description - matches BOTH names and file
         contents, ranks the hits, and (with approval) searches beyond the workspace.
         scope: 'workspace' (default), 'home', 'drives'/'everywhere', or a specific path."""
         import time
+        if path is not None:
+            scope = path
         q = (query or "").strip()
         if not q:
             return "Give a description or keywords to locate (e.g. 'the invoice parser')."
@@ -285,7 +361,10 @@ class WorkspaceTools:
                 if stop:
                     break
         if not results:
-            return f"Nothing matched {q!r} in scope '{scope}' (scanned {scanned} files)."
+            message = f"Nothing matched {q!r} in scope '{scope}' (scanned {scanned} files)."
+            if kind == "workspace":
+                message += " Try scope='drives' to search user folders and mounted volumes."
+            return message
         n = max(1, min(int(max_results or 12), 30))
         top = sorted(results.items(), key=lambda kv: kv[1][0], reverse=True)[:n]
         note = " — hit the time/size limit; narrow the scope" if stop and len(results) < 3 else ""
@@ -313,7 +392,7 @@ class WorkspaceTools:
             except OSError:
                 return
             entries = [e for e in entries if e.name.casefold() not in self.IGNORED
-                       and not e.name.startswith(".")][:200]
+                       and not e.name.startswith(".") and not self._is_junk(e.name)][:200]
             for i, e in enumerate(entries):
                 last = i == len(entries) - 1
                 lines.append(f"{prefix}{'└─ ' if last else '├─ '}{e.name}{'/' if e.is_dir() else ''}")
@@ -780,7 +859,8 @@ class WorkspaceTools:
         creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0
         proc = subprocess.Popen(command, cwd=self.root, shell=True, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True, errors="replace",
-                                env=pyenv.workspace_env(self.root), creationflags=creationflags)
+                                env=pyenv.workspace_env(self.root), creationflags=creationflags,
+                                start_new_session=(os.name != "nt"))
         try:
             stdout, stderr = proc.communicate(timeout=timeout)
             out = (stdout or "") + ("\n[stderr]\n" + stderr if stderr else "")
@@ -799,21 +879,54 @@ class WorkspaceTools:
 
     @staticmethod
     def _kill_tree(proc) -> None:
-        """Kill the process and all of its children (defeats orphaned grandchildren
-        that keep the output pipe open and would otherwise deadlock communicate())."""
-        if proc.poll() is not None:
-            return
-        try:
-            if os.name == "nt":
-                subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                               capture_output=True, timeout=15)
-            else:
-                proc.terminate()
+        """Kill the process and its descendants."""
+        if os.name == "nt":
+            if proc.poll() is None:
                 try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-        except (OSError, subprocess.TimeoutExpired):
+                    subprocess.run(
+                        ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                        capture_output=True, timeout=15,
+                    )
+                except (OSError, subprocess.TimeoutExpired):
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+            return
+
+        # POSIX commands are launched in a new session; proc.pid is the
+        # process-group ID. Kill the group, not just its shell leader.
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            return
+
+        # Give the group a moment to exit gracefully, then kill any
+        # remaining descendants even if the shell leader has exited.
+        try:
+            proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            pass
+
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
             try:
                 proc.kill()
             except OSError:
@@ -861,8 +974,8 @@ SCHEMAS = [
         "description": "Inspect actual files/folders in the workspace. Call before claiming a file exists. Use path='.' for the root.",
         "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}},
     {"type": "function", "function": {"name": "read_file",
-        "description": "Read a UTF-8 text file from the workspace, up to 1 MB.",
-        "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}},
+        "description": "Read a UTF-8 text file from the workspace. Optionally specify line_start and line_end for a numbered line range. Use ranges for large files.",
+        "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "line_start": {"type": "integer"}, "line_end": {"type": "integer"}}, "required": ["path"]}}},
     {"type": "function", "function": {"name": "search_files",
         "description": "Search workspace text files for a literal case-insensitive string.",
         "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "path": {"type": "string"}}, "required": ["query", "path"]}}},
@@ -903,7 +1016,7 @@ SCHEMAS = [
         "description": "Run the project's test command (auto-detected if omitted). Requires approval.",
         "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": []}}},
     {"type": "function", "function": {"name": "locate",
-        "description": "Find a file or folder from a VAGUE description when you don't know its exact name or path. Matches BOTH file names AND file contents, ranks the results, and returns the best paths with a snippet. Use this FIRST when the user refers to something without naming the exact file (e.g. 'work on the login page', 'the config for the parser'). scope: 'workspace' (default), 'home', 'drives'/'everywhere' (whole computer - needs approval), or a specific folder path.",
+        "description": "Find a file or folder from a VAGUE description when you don't know its exact name or path. Matches BOTH file names AND file contents, ranks the results, and returns the best paths with a snippet. Use this FIRST when the user refers to something without naming the exact file (e.g. 'work on the login page', 'the config for the parser'). scope: 'workspace' (default), 'home', 'drives'/'everywhere' (user folders and mounted volumes on macOS; available drives on Windows/Linux - needs approval), or a specific folder path.",
         "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "scope": {"type": "string"}, "max_results": {"type": "integer"}}, "required": ["query"]}}},
     {"type": "function", "function": {"name": "tree",
         "description": "Show a directory tree (names only) to understand a project's layout fast. depth defaults to 2.",

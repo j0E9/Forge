@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ast
 import json
+import platform
 import py_compile
 import re
 import shutil
@@ -45,7 +46,7 @@ TOOL_GROUPS = [
       "git_branch", "git_remote", "github_list_repos", "github_create_repo", "github_use_repo",
       "github_open_pr", "github_pr_status", "github_merge_pr")),
     (r"\b(e-?mail|mail|inbox|gmail|outlook|smtp|imap)\b", ("send_email", "read_email")),
-    (r"\b(adb|android|phone|apk|gradle|ssh|scp|remote|raspberry|server at)\b",
+    (r"\b(adb|android|phone|apk|gradle|emulator|ssh|scp|remote|raspberry|server at)\b",
      ("tcp_check", "adb_devices", "adb_connect", "adb_pair", "adb_shell", "adb_install",
       "adb_launch", "adb_logcat", "android_build", "ssh_run", "scp_transfer")),
     (r"\b(scan|open ports?|port scan|nmap|pentest|recon|whois|dns|ssl|tls|cert|subdomain|hash|vuln\w*|banner|"
@@ -101,7 +102,31 @@ def select_tools(all_schemas: list[dict], text: str, used: set[str] | None = Non
 # System prompt (kept short on purpose: ~300 tokens instead of ~1400)
 # --------------------------------------------------------------------------- #
 def build_system_prompt(workspace, extra_tools_hint: str = "", name: str = "Forge") -> str:
-    return f"""You are {name}, an autonomous coding agent with REAL access to this Windows computer through tools.
+    system_name = platform.system()
+
+    if system_name == "Windows":
+        shell_instruction = "Commands run in Windows cmd.exe: quote with double quotes, not single quotes."
+        crash_instruction = (
+            'To diagnose a crashing game/app/PC call diagnose_crashes (app=name) FIRST, '
+            'then explain the cause it found and the fix. For other PC questions use '
+            'system_info, list_processes, or run_command with PowerShell, e.g. '
+            'powershell -NoProfile -Command "Get-WinEvent -LogName Application -MaxEvents 30 | '
+            'Where-Object LevelDisplayName -eq \'Error\' | '
+            'Format-List TimeCreated,ProviderName,Message".'
+        )
+    else:
+        shell_instruction = (
+            "Commands run in the system shell (macOS/Linux: normally zsh or bash). "
+            "Use POSIX quoting with single quotes where appropriate. Do not use cmd.exe "
+            "or PowerShell commands unless explicitly running them on a Windows machine."
+        )
+        crash_instruction = (
+            "For system and process diagnostics use system_info, list_processes, and "
+            "run_command with native macOS/Linux commands. The diagnose_crashes tool "
+            "uses Windows Event Logs and is only applicable to Windows."
+        )
+
+    return f"""You are {name}, an autonomous coding agent with REAL access to this {system_name} computer through tools.
 You are NOT a text-only chatbot. Never say you cannot access the machine, files, images or commands -
 call a tool instead. Workspace root: {workspace} (use paths relative to it).
 
@@ -112,8 +137,8 @@ Finding things: when the user refers to a file, folder or project WITHOUT giving
 path (e.g. "work on the login page", "the project called Genesis"), call locate(query=...) FIRST - it
 matches names AND contents and also checks folders next to the workspace. If locate finds nothing, or
 the user says it's elsewhere / outside the workspace / on the PC, call locate AGAIN with scope='drives'
-(whole computer) or scope='home' - do NOT reuse path='.' and do NOT claim it's in the workspace when it
-is not. Only ask the user where something is after a drives-scope search also fails. Use tree() for
+(user folders and mounted volumes on macOS; available drives on Windows/Linux) or scope='home' - do NOT reuse path='.' and do NOT claim it's in the workspace when it
+is not. Only ask the user where something is after that search also fails. Use tree() for
 layout and file_outline() for a file's functions/classes.
 
 Memory across chats: if the user refers to something from an earlier or different chat ("like we
@@ -127,8 +152,21 @@ placeholder URL like <your-username>. If a tool says no token or access is denie
 set a GitHub token in Connectors - do not retry blindly or claim success. (The user can also click the
 "Push workspace to GitHub" button in Connectors, which does all of this without you.)
 
+GitHub-to-app workflow: When asked to build an app from GitHub, first call
+github_list_repos to identify the requested existing repository. Use its actual
+clone URL with git_clone; never guess a repository URL or create a new repository.
+After cloning, inspect the project using list_files/tree and read its build and
+configuration files. Identify the platform from actual project files before
+choosing a build process. For Android projects, look for settings.gradle,
+build.gradle, AndroidManifest.xml, or Gradle Kotlin equivalents. Then call
+android_build with cwd set to the actual Android project root. Check adb_devices,
+install the resulting APK with adb_install, launch it with adb_launch, and use
+adb_logcat to verify runtime behavior. If no Android project is found, do not
+attempt an Android build. Do not claim an app was built, installed, or launched
+unless the corresponding tool returned evidence of success.
+
 Target project: git/GitHub actions run in the active workspace BY DEFAULT. If the user names a specific
-project or path (e.g. 'PR the changes in "E:\\CodingProjects\\MyApp"'), pass project="<that full path>"
+project or path, pass project="<that full native filesystem path>"
 to the git_* / github_* tool so git runs in THAT repository - do NOT open the PR in the default
 workspace or some other repo. Each repo has its own GitHub remote; the PR lands in the remote of the
 project you point git at.
@@ -162,9 +200,9 @@ How to work:
 5. If the user asked a question, ANSWER it in your final message with the real values you found
    (do not write them to a file unless asked). Otherwise finish with 2-4 lines: what you did, how
    you verified it, anything still failing.
-To diagnose a crashing game/app/PC call diagnose_crashes (app=name) FIRST, then explain the cause it
-found and the fix. For other PC questions use system_info, list_processes, or run_command with PowerShell, e.g. powershell -NoProfile -Command "Get-WinEvent -LogName Application -MaxEvents 30 | Where-Object LevelDisplayName -eq 'Error' | Format-List TimeCreated,ProviderName,Message".
-Commands run in Windows cmd.exe: quote with double quotes, not single quotes. Python packages:
+{crash_instruction}
+
+{shell_instruction} Python packages:
 install_dependency installs into the workspace .venv, and run_command/start_server use it automatically.
 Python web servers: end the file with  if __name__ == "__main__": app.run(port=PORT)  and start_server
 "python FILE.py". Static sites: start_server "python -m http.server PORT". Write ALL files first, then
@@ -290,6 +328,52 @@ _ALIASES = {
 }
 
 
+# Tools that only look at the workspace. Repeating one without a change in between gives the same answer.
+READ_ONLY_TOOLS = frozenset({"read_file", "read_lines", "search_files", "list_files", "tree", "locate",
+                             "grep_regex", "find_in_file", "find_folder"})
+_FOLDER_LISTING_TOOLS = frozenset({"tree", "list_files", "search_files", "grep_regex", "locate", "find_in_file"})
+
+# Names a model reaches for that Forge spells differently.
+TOOL_NAME_ALIASES = {
+    "print_tree": "tree", "show_tree": "tree", "directory_tree": "tree", "list_tree": "tree", "dir_tree": "tree",
+    "open_file": "read_file", "view_file": "read_file", "cat": "read_file", "cat_file": "read_file",
+    "get_file": "read_file", "read": "read_file", "file_read": "read_file", "view": "read_file",
+    "ls": "list_files", "list_dir": "list_files", "list_directory": "list_files", "listdir": "list_files",
+    "dir": "list_files", "list_folder": "list_files",
+    "grep": "search_files", "search": "search_files", "find_files": "search_files", "search_code": "search_files",
+    "ripgrep": "search_files", "rg": "search_files", "search_in_files": "search_files",
+    "create_file": "write_file", "save_file": "write_file", "write": "write_file", "file_write": "write_file",
+    "shell": "run_command", "bash": "run_command", "exec": "run_command", "execute": "run_command",
+    "run_shell": "run_command", "terminal": "run_command", "sh": "run_command", "run": "run_command",
+    "replace_in_file": "edit_file", "str_replace": "edit_file", "update_file": "edit_file", "patch_file": "edit_file",
+    "mkdir": "make_dir", "create_directory": "make_dir", "create_dir": "make_dir",
+}
+
+
+def resolve_tool_name(name: str, known) -> str | None:
+    """Map a misspelled or invented tool name to a real one, or None when it is not clear."""
+    import difflib
+    if name in known:
+        return name
+    key = re.sub(r"[^a-z0-9_]", "", (name or "").lower().replace("-", "_"))
+    if key in known:
+        return key
+    target = TOOL_NAME_ALIASES.get(key)
+    if target in known:
+        return target
+    close = difflib.get_close_matches(key, sorted(known), n=1, cutoff=0.88)
+    return close[0] if close else None
+
+
+def unknown_tool_message(name: str, known) -> str:
+    import difflib
+    close = difflib.get_close_matches((name or "").lower(), sorted(known), n=4, cutoff=0.5)
+    core = [n for n in ("read_file", "write_file", "edit_file", "list_files", "search_files", "run_command") if n in known]
+    return (f"ERROR: unknown tool '{name}'. "
+            + (f"Closest: {', '.join(close)}. " if close else "")
+            + f"Core tools: {', '.join(core)}. Call one of the real tool names exactly.")
+
+
 def normalize_args(name: str, args, schema: dict | None):
     """Return (args, error). Maps common wrong names to the real ones."""
     args = dict(args) if isinstance(args, dict) else {}
@@ -297,6 +381,8 @@ def normalize_args(name: str, args, schema: dict | None):
         return args, None
     params = schema.get("parameters", {}) or {}
     props = params.get("properties", {}) or {}
+    if name in _FOLDER_LISTING_TOOLS and "path" in props and str(args.get("path", ".")).strip() == "":
+        args["path"] = "."  # an empty folder means the workspace root
     for canon, aliases in _ALIASES.items():
         if canon in props and canon not in args:
             for a in aliases:
@@ -423,29 +509,42 @@ def estimate_tokens(messages: list[dict], tools: list[dict] | None = None) -> in
     return n // 4 + 1
 
 
-def compact_messages(messages: list[dict], keep_recent: int = 4, budget_tokens: int | None = None,
-                     tools: list[dict] | None = None) -> None:
-    """In place: shorten old tool results and the file bodies the model already wrote."""
+DEFAULT_CONTEXT_BUDGET = 48000  # tokens, for providers that do not report a context window
+
+
+def compact_messages(messages: list[dict], keep_recent: int = 6, budget_tokens: int | None = None,
+                     tools: list[dict] | None = None, scale: float = 1.0) -> None:
+    """In place: shrink the context only as far as the budget requires, oldest results first.
+
+    File reads and search results are what the model works from, so they stay whole until the
+    context is actually full. Clipping them early made the model forget what it had read and
+    read the same file again and again.
+    """
+    budget_tokens = budget_tokens or DEFAULT_CONTEXT_BUDGET
     tool_idx = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
-    old = set(tool_idx[:-keep_recent]) if len(tool_idx) > keep_recent else set()
+    protected_tools = set(tool_idx[-keep_recent:]) if keep_recent else set()
     last_assistant = max((i for i, m in enumerate(messages) if m.get("role") == "assistant"), default=-1)
+    for i in tool_idx:  # oldest first
+        if estimate_tokens(messages, tools) * scale <= budget_tokens:
+            break
+        content = messages[i].get("content") or ""
+        if i not in protected_tools and len(content) > 300:
+            messages[i]["content"] = clip(content, 300) + "\n[older result clipped to save space; call the tool again if you need it]"
     for i, m in enumerate(messages):
-        if i in old:
-            m["content"] = clip(m.get("content") or "", 300)
         if m.get("role") == "assistant" and i != last_assistant:
             for c in m.get("tool_calls") or []:
                 a = c.get("function", {}).get("arguments")
                 if isinstance(a, dict) and isinstance(a.get("content"), str) and len(a["content"]) > 200:
                     a["content"] = a["content"][:120] + f"...[{len(a['content'])} chars, already written]"
-    if budget_tokens:
-        # Still too big: clip everything except system + last user + last 2 messages harder.
-        protected = {0, len(messages) - 1, len(messages) - 2}
-        for limit in (1500, 600, 250):
-            if estimate_tokens(messages, tools) <= budget_tokens:
-                break
-            for i, m in enumerate(messages):
-                if i not in protected and m.get("role") in ("tool", "assistant", "user") and len(m.get("content") or "") > limit:
-                    m["content"] = clip(m["content"], limit)
+    # Still too big: clip everything except system + last user + last 2 messages harder.
+    protected = {0, len(messages) - 1, len(messages) - 2}
+    for limit in (1500, 600, 250):
+        if estimate_tokens(messages, tools) * scale <= budget_tokens:
+            break
+        for i, m in enumerate(messages):
+            if (i not in protected and not m.get("_pin") and m.get("role") in ("tool", "assistant", "user")
+                    and len(m.get("content") or "") > limit):
+                m["content"] = clip(m["content"], limit)
 
 
 # --------------------------------------------------------------------------- #
@@ -464,6 +563,69 @@ def port_from_command(cmd: str):
 def requested_ports(task: str) -> list[int]:
     return sorted({int(p) for p in re.findall(r"(?i)\bport\s*(?:number\s*)?:?\s*(\d{2,5})\b", task or "")})
 
+
+
+def _current_subtask_contract(task):
+    """Return only the current subtask, excluding unrelated request context."""
+    text = str(task or "")
+    marker = "\n\nCurrent subtask: "
+    if marker in text:
+        text = text.split(marker, 1)[1]
+        boundary = "\n\nOnly perform this subtask."
+        if boundary in text:
+            text = text.split(boundary, 1)[0]
+    return text
+
+
+def _output_contract_problems(task, final_text):
+    """Check only explicit, objectively verifiable response-format requirements."""
+    contract = _current_subtask_contract(task)
+    answer = str(final_text or "")
+    problems = []
+
+    bullet_match = re.search(
+        r"\bexactly\s+(\d+)\s+(?:concise\s+)?(?:bullet\s+points?|bullets?)\b",
+        contract,
+        re.IGNORECASE,
+    )
+    if bullet_match:
+        required = int(bullet_match.group(1))
+        if required <= 50:
+            in_fence = False
+            bullet_count = 0
+            for line in answer.splitlines():
+                if re.match(r"^\s*```", line):
+                    in_fence = not in_fence
+                    continue
+                if not in_fence and re.match(r"^\s*[-*+]\s+\S", line):
+                    bullet_count += 1
+
+            if bullet_count != required:
+                problems.append(
+                    f"the task requires exactly {required} bullet points, "
+                    f"but the reply contains {bullet_count}"
+                )
+
+    heading_match = re.search(
+        r"\b(?:include|use|add)\s+(?:(?:the|a)\s+)?heading\s+"
+        r"(['\"`])([^'\"`]+?)\1",
+        contract,
+        re.IGNORECASE,
+    )
+    if heading_match:
+        required_heading = heading_match.group(2).strip()
+        heading_pattern = (
+            r"(?im)^\s{0,3}#{1,6}\s+"
+            + re.escape(required_heading)
+            + r"\s*#*\s*$"
+        )
+        if not re.search(heading_pattern, answer):
+            problems.append(
+                f"the reply is missing the required heading "
+                f"'{required_heading}'"
+            )
+
+    return problems
 
 class Supervisor:
     """Watches every tool call and, at the end, checks the real state of the machine."""
@@ -594,6 +756,7 @@ class Supervisor:
                 and not wants_answer(task)):
             problems.append("you created runnable code but never ran or checked it - verify the result "
                             "(run_command / run_tests / start_server + check_url) before reporting done")
+        problems.extend(_output_contract_problems(task, final_text))
         return not problems, passed, problems
 
     def grade(self, passed, problems) -> str:
@@ -601,5 +764,79 @@ class Supervisor:
         if problems:
             return f"⚠ needs work — {len(problems)} issue(s), {len(passed)} check(s) passed"
         if passed:
-            return f"✓ solid — {len(passed)} independent check(s) passed, no issues found"
+            return f"✓ checks passed — {len(passed)} independent check(s), no issues found"
         return "✓ done — no build artifacts to verify"
+
+
+# --------------------------------------------------------------------------- #
+# Grounding: an answer about the project must come from the project
+# --------------------------------------------------------------------------- #
+_INVESTIGATE = re.compile(r"(?i)\b(explain|find|where|which|how (?:does|do|is)|list|show|what (?:does|is|are)|look|"
+                          r"analy[sz]e|review|check|inspect|summari[sz]e|describe|trace|locate|search|audit|read)\b")
+_WORKSPACE_CUES = re.compile(r"(?i)\b(files?|functions?|code(?:base)?|project|repo(?:sitory)?|folder|director(?:y|ies)|"
+                             r"workspace|modules?|class(?:es)?|scripts?|source|implementation)\b")
+_FILE_TOKEN = re.compile(r"`([\w./-]+\.(?:py|js|jsx|ts|tsx|json|md|html|css|go|rs|java|kt|c|cc|cpp|h|hpp|sh|yml|yaml|"
+                         r"toml|txt|sql|rb|php|swift))`")
+_SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".next", "target"}
+
+
+def _workspace_files(workspace, limit: int = 20000) -> list[str]:
+    import os
+    out = []
+    root = str(workspace)
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS and not d.startswith(".")]
+        for f in filenames:
+            out.append(os.path.relpath(os.path.join(dirpath, f), root).replace("\\", "/"))
+            if len(out) >= limit:
+                return out
+    return out
+
+
+def grounding_problem(task: str, answer: str, workspace, executed_tools, seen_text) -> str:
+    """Return a correction when an answer about the project was not read from the project, else ''."""
+    task, answer = task or "", answer or ""
+    if workspace is None or not (_INVESTIGATE.search(task) and _WORKSPACE_CUES.search(task)):
+        return ""
+    try:
+        files = _workspace_files(workspace)
+    except OSError:
+        return ""
+    if not files:
+        return ""
+    if not (set(executed_tools) & READ_ONLY_TOOLS or "run_command" in executed_tools):
+        return ("You answered without looking at the workspace. Do not answer from memory. Call list_files or "
+                "search_files to find the relevant files, read them with read_file, then answer using only what "
+                "you read. Name only files and functions that appeared in tool results.")
+    rels = {f.lower() for f in files}
+    names = {f.rsplit("/", 1)[-1] for f in rels}
+    blob = (" ".join(seen_text) + " " + task).lower()
+    invented = []
+    for m in _FILE_TOKEN.finditer(answer):
+        tok = m.group(1).lower().replace("\\", "/").lstrip("./")
+        if tok in rels or tok.rsplit("/", 1)[-1] in names or tok in blob:
+            continue
+        invented.append(m.group(1))
+    invented = list(dict.fromkeys(invented))[:6]
+    if invented:
+        return ("Your answer names files that do not exist in the workspace and never appeared in any tool "
+                "result: " + ", ".join(invented) + ". Look at the real files (list_files / search_files / "
+                "read_file), correct the answer, and name only what you saw.")
+    return ""
+
+
+_GENERIC_REPLY = re.compile(r"(?i)(what would you like|what can i (?:help|do)|how can i (?:help|assist)|"
+                            r"let me know (?:what|how|which)|i['\u2019]?m ready|i am ready|ready to help|ready for your|"
+                            r"waiting for (?:your|further)|please (?:tell|let) me)")
+
+
+def off_task_problem(task: str, answer: str, executed_tools) -> str:
+    """After real work, a 'what would you like to do?' reply means the model lost the task."""
+    if not executed_tools or len((task or "").split()) <= 4:
+        return ""
+    answer = answer or ""
+    message = ("That reply does not answer the task; it reads as if the task was forgotten. The task is: "
+               f"{task[:300]} Continue with tools, or answer it now from what you read above.")
+    if len(answer) < 400 and _GENERIC_REPLY.search(answer):
+        return message
+    return ""

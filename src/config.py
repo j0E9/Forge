@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 
 APP_DIR_NAME = "LocalAICodeAgent"
 
 DEFAULTS: dict = {
-    # Active provider: "ollama" | "openai" | "anthropic"
+    # Active provider: "ollama" | "openai" | "anthropic" | "dgx"
     "provider": "ollama",
 
     # Local Ollama. Default to a capable tool-calling coder model; if it is not
@@ -39,7 +40,7 @@ DEFAULTS: dict = {
     # 12k is enough and fits small GPUs (4 GB) far better than 32k, which caused
     # heavy CPU offload, slow replies and garbled output.
     "num_ctx": 12288,
-    "max_steps": 20,
+    "max_steps": 40,
 
     # Connectors (non-secret parts; tokens/passwords live encrypted in secrets.json)
     "github_user": "",
@@ -70,17 +71,26 @@ OPENAI_MODEL_SUGGESTIONS = [
     "qwen/qwen-2.5-coder-32b-instruct", "google/gemini-2.0-flash-001",
 ]
 ANTHROPIC_MODEL_SUGGESTIONS = [
-    "claude-3-5-sonnet-latest", "claude-3-5-haiku-latest",
-    "claude-3-7-sonnet-latest", "claude-opus-4-latest", "claude-sonnet-4-latest",
+    "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2",
 ]
 
 
 def config_dir() -> Path:
-    base = os.environ.get("APPDATA")
-    if base:
-        d = Path(base) / APP_DIR_NAME
+    if sys.platform == "darwin":
+        d = Path.home() / "Library" / "Application Support" / APP_DIR_NAME
+        legacy = Path.home() / f".{APP_DIR_NAME.lower()}"
+
+        # Preserve existing settings and conversation data during migration.
+        if legacy.is_dir() and not d.exists():
+            d.parent.mkdir(parents=True, exist_ok=True)
+            legacy.replace(d)
     else:
-        d = Path.home() / f".{APP_DIR_NAME.lower()}"
+        base = os.environ.get("APPDATA")
+        if base:
+            d = Path(base) / APP_DIR_NAME
+        else:
+            d = Path.home() / f".{APP_DIR_NAME.lower()}"
+
     d.mkdir(parents=True, exist_ok=True)
     return d
 

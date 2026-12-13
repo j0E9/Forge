@@ -16,6 +16,7 @@ timeout, so a remote call can never hang the agent.
 from __future__ import annotations
 
 import os
+import signal
 import shutil
 import socket
 import subprocess
@@ -25,22 +26,43 @@ MAX_OUTPUT_CHARS = 16000
 
 
 def _kill_tree(proc) -> None:
-    if proc.poll() is not None:
-        return
+    """Terminate the process and its children."""
     try:
         if os.name == "nt":
-            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                           capture_output=True, timeout=15)
+            if proc.poll() is None:
+                subprocess.run(
+                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                    capture_output=True, timeout=15
+                )
         else:
-            proc.terminate()
+            # _exec starts a new session, making the PID its process-group ID.
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+
             try:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                proc.kill()
+                pass
+
+            # Kill children that outlive the command's main process.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=2)
+
     except (OSError, subprocess.TimeoutExpired):
         try:
             proc.kill()
-        except OSError:
+            proc.wait(timeout=2)
+        except (OSError, subprocess.TimeoutExpired):
             pass
 
 
@@ -51,7 +73,8 @@ def _exec(cmd: list[str], timeout: int = 60, cwd=None):
     try:
         proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 text=True, errors="replace", env=os.environ.copy(),
-                                creationflags=creationflags)
+                                creationflags=creationflags,
+                                start_new_session=(os.name != "nt"))
     except FileNotFoundError:
         return None, f"(executable not found: {cmd[0]})"
     except OSError as exc:

@@ -11,6 +11,7 @@ import itertools
 import os
 import platform
 import re
+import signal
 import socket
 import subprocess
 import threading
@@ -25,6 +26,42 @@ _SERVERS: dict[str, dict] = {}
 _LOCK = threading.Lock()
 _COUNTER = itertools.count(1)
 MAX_LOG_LINES = 400
+
+
+def _terminate_process_tree(proc, wait: int = 5) -> None:
+    """Terminate a server and all processes in its process group."""
+    if os.name == "nt":
+        if proc.poll() is not None:
+            return
+        subprocess.run(
+            ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+            capture_output=True, timeout=15
+        )
+        return
+
+    # start_new_session=True makes proc.pid the process-group ID.
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+
+    try:
+        proc.wait(timeout=wait)
+    except subprocess.TimeoutExpired:
+        pass
+
+    # Also terminate children if the shell/server parent exited first.
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=2)
+
 
 
 def _pump(server_id: str, stream):
@@ -95,7 +132,7 @@ class HostingTools:
             proc = subprocess.Popen(command, cwd=str(workdir), shell=True,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     text=True, errors="replace", env=pyenv.workspace_env(self.root),
-                                    bufsize=1)
+                                    bufsize=1, start_new_session=(os.name != "nt"))
         except OSError as exc:
             return f"Failed to start process: {exc}"
         server_id = f"srv{next(_COUNTER)}"
@@ -162,15 +199,7 @@ class HostingTools:
         if proc.poll() is not None:
             return f"{server_id} already stopped (code {proc.poll()})."
         try:
-            if platform.system() == "Windows":
-                subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                               capture_output=True, timeout=15)
-            else:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
+            _terminate_process_tree(proc)
         except (OSError, subprocess.TimeoutExpired) as exc:
             return f"Failed to stop {server_id}: {exc}"
         self.log(f"Stopped {server_id}")
@@ -194,11 +223,7 @@ def shutdown_all():
         proc = info["proc"]
         if proc.poll() is None:
             try:
-                if platform.system() == "Windows":
-                    subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                                   capture_output=True, timeout=10)
-                else:
-                    proc.terminate()
+                _terminate_process_tree(proc, wait=2)
             except (OSError, subprocess.TimeoutExpired):
                 pass
 
